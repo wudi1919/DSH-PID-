@@ -137,6 +137,37 @@ check('对比指标按数据逐行', compare.includes('| wheel-m1-before |'))
 
 check('通用 CSV 可画', (await run({ stage: 'chart', dataFile: join(DATA, 'generic.csv') })).includes('generic.csv'))
 check('FireWater 可画', (await run({ stage: 'chart', dataFile: join(DATA, 'firewater.csv'), wheel: '1' })).includes('firewater.csv'))
+
+// 串口原始日志：13 列遥测里夹着 POS/状态回包，解析器要跳过而不是报错
+const mixed = []
+telemetry(1).forEach((r, i) => {
+  mixed.push([F(i * DT), ...r.map(F)].join(','))
+  if (i % 20 === 0) mixed.push('POS:0.000,0.000,0.1,R:1,1')
+  if (i % 40 === 0) mixed.push('0,0.0,0.0,0.0,0.0')
+})
+mixed.splice(5, 0, 'YAW_LOOP:1')
+writeFileSync(join(DATA, 'mixed-serial.log'), mixed.join('\n') + '\n')
+const mixedOut = await run({ stage: 'chart', dataFile: join(DATA, 'mixed-serial.log'), wheel: '1' })
+check('混着 POS/回包的原始日志可画', mixedOut.includes('mixed-serial.log'))
+check('跳过的非数据行会报出来', mixedOut.includes('已忽略'))
+
+// 往复指令不是阶跃：必须走跟踪指标，不能算出 1e18 % 这种超调
+const recipRows = []
+for (let i = 0; i < 240; i++) {
+  const t = i * DT
+  const dir = Math.floor(Math.max(0, t - 0.5) / 1) % 2 === 0 ? 1 : -1
+  const target = t < 0.5 ? 0 : dir * 100
+  const lag = 1 - Math.exp(-(((t - 0.5) % 1) || 1) / 0.12)
+  const act = target * lag
+  const row = [0.1, act, 0, 0, 0]
+  for (let w = 1; w <= 4; w++) row.push(target, act * (1 + w * 0.01))
+  recipRows.push(row)
+}
+writeFirmwareCsv(join(DATA, 'reciprocating.csv'), recipRows)
+const recipOut = await run({ stage: 'chart', dataFile: join(DATA, 'reciprocating.csv'), wheel: '1' })
+check('往复运动走跟踪指标', recipOut.includes('跟踪指标'))
+check('往复运动不再出现天文数字超调', !/\de\+\d/.test(recipOut.split('### 最近几次调参')[0]))
+check('往复运动给出 RMS', recipOut.includes('RMS'))
 check('JSON 可画', (await run({ stage: 'chart', dataFile: join(DATA, 'tuned.json') })).includes('tuned.json'))
 const custom = await run({ stage: 'chart', dataFile: join(DATA, 'tuned.json'), outDir: join(OUT, 'custom') })
 check('outDir 可覆盖默认目录', custom.includes(join('custom', 'tuned-pid.svg')) && existsSync(join(OUT, 'custom', 'tuned-pid.svg')))

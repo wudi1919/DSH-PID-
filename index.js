@@ -19,9 +19,13 @@ import { renderProtocol } from './protocol.js'
 import {
   PALETTE,
   analyze,
+  analyzeError,
   buildGroups,
+  errorNote,
+  modeOf,
   parseTelemetry,
   renderChart,
+  renderErrorTable,
   renderMetricsTable,
   summaryNote,
 } from './chart.js'
@@ -31,7 +35,7 @@ export const inject = ['tools']
 const CHASSIS_IDS = CHASSIS.map((c) => c.id)
 const STAGE_IDS = [...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol', 'chart']
 
-const LOG_HEADER = '时间,数据文件,环节,参数,稳态误差,超调,调节时间,纹波,折线图'
+const LOG_HEADER = '时间,数据文件,环节,参数,稳态误差/平均误差,超调,调节时间,纹波,折线图,模式'
 
 /** 本轮只改参数的提醒，贴在所有 stage=chart 输出的末尾 */
 const CONSTRAINT = '> 约束：本轮只改参数、不改程序。确实要改程序（缺接口/量纲错/逻辑缺陷）时，先给用户「修改建议报告」——现象证据、文件:函数、改法、风险——等确认后再动手。'
@@ -180,6 +184,7 @@ const tool = {
           file,
           name: basename(file, extname(file)),
           t: parsed.t,
+          skipped: parsed.skipped ?? 0,
           groups: groups.map((g) => ({ ...g, xs: xsOf(g.act) })),
         })
       }
@@ -204,8 +209,14 @@ const tool = {
             values: rg.act,
           })
         })
-        const m = analyze(g.xs, g.cmd, g.act)
-        return { title: g.title, unit: g.unit, notes: summaryNote(m, g.unit), series }
+        const mode = modeOf(g.cmd)
+        const m = mode === 'step' ? analyze(g.xs, g.cmd, g.act) : analyzeError(g.cmd, g.act)
+        return {
+          title: g.title,
+          unit: g.unit,
+          notes: mode === 'step' ? summaryNote(m, g.unit) : errorNote(m, g.unit),
+          series,
+        }
       })
 
       const title = args.title ? String(args.title) : 'PID 调参结果'
@@ -230,13 +241,17 @@ const tool = {
       await mkdir(dirname(out), { recursive: true })
       await writeFile(out, svg, 'utf8')
 
-      // ---- 指标 ----
-      const rows = single
-        ? base.groups.map((g) => ({ label: g.title, unit: g.unit, metrics: analyze(g.xs, g.cmd, g.act) }))
-        : runs.map((r) => {
-          const g = r.groups[0]
-          return { label: r.name, unit: g.unit, metrics: analyze(g.xs, g.cmd, g.act) }
-        })
+      // ---- 指标：按指令形态选模型（阶跃 / 保持 / 跟踪）----
+      const entries = single
+        ? base.groups.map((g) => ({ label: g.title, unit: g.unit, group: g }))
+        : runs.map((r) => ({ label: r.name, unit: r.groups[0].unit, group: r.groups[0] }))
+
+      const byMode = { step: [], hold: [], track: [] }
+      for (const e of entries) {
+        const mode = modeOf(e.group.cmd)
+        if (mode === 'step') byMode.step.push({ ...e, metrics: analyze(e.group.xs, e.group.cmd, e.group.act) })
+        else byMode[mode].push({ ...e, error: analyzeError(e.group.cmd, e.group.act) })
+      }
 
       // ---- 记录：每轮一行，便于看「调前 / 调后」的收敛过程 ----
       const stamp = nowStamp()
@@ -245,17 +260,21 @@ const tool = {
         : join(chartDir, 'tune-log.csv')
       const logRows = runs.map((r) => {
         const g = r.groups[0]
-        const m = analyze(g.xs, g.cmd, g.act)
+        const mode = modeOf(g.cmd)
+        const m = mode === 'step' ? analyze(g.xs, g.cmd, g.act) : analyzeError(g.cmd, g.act)
+        const primary = mode === 'step' ? m.ssErr : m.mae
+        const ripple = m.ripple
         return [
           stamp,
           csvCell(r.name),
           csvCell(g.title),
           csvCell(gains),
-          numCell(m.ssErr, 2),
+          numCell(primary, 2),
           numCell(m.overshootPct, 1),
           numCell(m.settleTimeS, 2),
-          numCell(m.ripple, 1),
+          numCell(ripple, 1),
           csvCell(out),
+          mode,
         ].join(',')
       })
       const recent = await appendTuneLog(logFile, logRows).catch(() => [])
@@ -265,17 +284,29 @@ const tool = {
       lines.push(`- 数据：${files.map((f) => `\`${f}\``).join('、')}`)
       lines.push(`- 折线图：\`${out}\`（SVG，可直接打开或作为交付物展示）`)
       lines.push(`- 调参记录：\`${logFile}\``, '')
+      const skipped = runs.reduce((n, r) => n + (r.skipped ?? 0), 0)
+      if (skipped) lines.push(`> 已忽略 ${skipped} 行非数据输出（POS / 状态回包等）。`, '')
       if (!single) lines.push(`> 指标针对每个文件的第一张面板（${base.groups[0].title}）。`, '')
-      lines.push(renderMetricsTable(rows))
+
+      const sections = []
+      if (byMode.step.length) sections.push(['### 阶跃指标', '', renderMetricsTable(byMode.step)].join('\n'))
+      if (byMode.hold.length) {
+        sections.push(['### 保持指标（指令恒定：看偏差与漂移）', '', renderErrorTable(byMode.hold)].join('\n'))
+      }
+      if (byMode.track.length) {
+        sections.push(['### 跟踪指标（往复/多段指令：看跟随误差）', '', renderErrorTable(byMode.track, { rms: true })].join('\n'))
+      }
+      lines.push(sections.join('\n\n'))
 
       if (recent.length) {
         lines.push('', '### 最近几次调参', '')
-        lines.push('| 时间 | 数据 | 环节 | 参数 | 稳态误差 | 超调 | 调节时间 | 纹波 |')
-        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
+        lines.push('| 时间 | 数据 | 环节 | 参数 | 主指标 | 超调 | 调节时间 | 纹波 | 模式 |')
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
         for (const row of recent) {
           const c = row.split(',')
           if (c.length < 9) continue
-          lines.push(`| ${c[0]} | ${c[1]} | ${c[2]} | ${c[3] || '—'} | ${c[4] || '—'} | ${c[5] || '—'} | ${c[6] || '—'} | ${c[7] || '—'} |`)
+          const mode = { step: '阶跃', hold: '保持', track: '跟踪' }[c[9]] ?? '—'
+          lines.push(`| ${c[0]} | ${c[1]} | ${c[2]} | ${c[3] || '—'} | ${c[4] || '—'} | ${c[5] || '—'} | ${c[6] || '—'} | ${c[7] || '—'} | ${mode} |`)
         }
       }
 

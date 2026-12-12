@@ -53,6 +53,12 @@ function fromHeader(header, body) {
 }
 
 function fromPositional(body, width) {
+  if (width === TELEMETRY_FIELDS.length + 1) {
+    // 带时间列的固件遥测：t_s + 13 个通道
+    const channels = new Map()
+    TELEMETRY_FIELDS.forEach((name, i) => channels.set(name, body.map((r) => r[i + 1])))
+    return { t: body.map((r) => r[0]), channels }
+  }
   if (width === TELEMETRY_FIELDS.length) {
     const channels = new Map()
     TELEMETRY_FIELDS.forEach((name, i) => channels.set(name, body.map((r) => r[i])))
@@ -147,22 +153,48 @@ export function parseTelemetry(text, ext = '') {
   if (!lines.length) throw new Error('数据文件是空的')
 
   if (ext === '.json' || /^[[{]/.test(lines[0])) return align(parseJson(lines.join('\n')))
-  if (/^[^,;:\t]+\s*:\s*[-+.\d]/.test(lines[0])) return align(parseFireWater(lines))
+  // 串口原始日志里常混着 `POS:...`、`YAW_LOOP:1` 这类回包：只有一半以上的行是
+  // `名字:数值` 时才按 FireWater 解析，否则按表格解析、把非数据行跳过。
+  const fwLines = lines.filter((l) => /^[^:,;\t]+\s*:\s*[-+.\d]/.test(l))
+  if (fwLines.length >= Math.max(2, lines.length * 0.5)) return align(parseFireWater(fwLines))
 
+  return align(parseDelimited(lines))
+}
+
+/** 逗号/制表符/分号分隔的表格；列宽取众数，非数字或列数不对的行直接跳过 */
+function parseDelimited(lines) {
   const delim = [',', '\t', ';'].find((d) => lines[0].includes(d)) ?? ','
   const cells = lines.map((l) => l.split(delim).map((s) => s.trim()))
   const header = cells[0].some((c) => Number.isNaN(numOf(c))) ? cells[0] : null
-  const body = (header ? cells.slice(1) : cells).map((r) => r.map(numOf))
-  if (!body.length) throw new Error('只有表头，没有数据行')
+  const raw = header ? cells.slice(1) : cells
+  if (!raw.length) throw new Error('只有表头，没有数据行')
 
-  const bad = body.findIndex((r) => r.some((v) => !Number.isFinite(v)))
-  if (bad >= 0) {
-    const shown = (header ? cells[bad + 1] : cells[bad]).join(delim)
-    throw new Error(`第 ${bad + 1} 行有非数字内容：${shown}`)
+  const counts = new Map()
+  for (const r of raw) counts.set(r.length, (counts.get(r.length) ?? 0) + 1)
+  const width = [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0]
+
+  const rows = []
+  let skipped = 0
+  let sample = ''
+  for (const r of raw) {
+    const nums = r.length === width ? r.map(numOf) : null
+    if (!nums || nums.some((v) => !Number.isFinite(v))) {
+      skipped++
+      if (!sample) sample = r.join(delim)
+      continue
+    }
+    rows.push(nums)
+  }
+  if (rows.length < 4) {
+    throw new Error(
+      `只认出 ${rows.length} 行数据（跳过 ${skipped} 行非数据输出${sample ? `，例如：${sample}` : ''}），至少需要 4 行`,
+    )
   }
 
-  const width = body.reduce((w, r) => Math.max(w, r.length), 0)
-  return align(header ? fromHeader(header, body) : fromPositional(body, width))
+  const useHeader = header && header.length === width ? header : null
+  const out = useHeader ? fromHeader(useHeader, rows) : fromPositional(rows, width)
+  out.skipped = skipped
+  return out
 }
 
 /* -------------------------------------------------------------- 通道分组 */
@@ -238,12 +270,18 @@ export function buildGroups(t, channels, { wheel = 'all' } = {}) {
 
 /** 各量纲的验收门限（与 content.js 的 accept 对齐） */
 const SPEC = {
-  RPM: { ssErr: 2, overshoot: 15, settle: 0.5, ripple: 10 },
-  '°': { ssErr: 2, overshoot: 15, settle: 1.5, ripple: 2 },
-  'rad/s': { ssErr: 0.05, overshoot: 15, settle: 1.5, ripple: 0.1 },
+  RPM: { ssErr: 2, overshoot: 15, settle: 0.5, ripple: 10, err: 10 },
+  '°': { ssErr: 2, overshoot: 15, settle: 1.5, ripple: 2, err: 5 },
+  'rad/s': { ssErr: 0.05, overshoot: 15, settle: 1.5, ripple: 0.1, err: 0.1 },
 }
 
-const specFor = (unit) => SPEC[unit] ?? { ssErr: 2, overshoot: 15, settle: 1.5, ripple: 2 }
+const specFor = (unit) => SPEC[unit] ?? { ssErr: 2, overshoot: 15, settle: 1.5, ripple: 2, err: 2 }
+
+const digitsFor = (span) => (span >= 100 ? 0 : span >= 10 ? 1 : span >= 1 ? 2 : 3)
+const xDigitsFor = (span) => (span >= 20 ? 0 : span >= 5 ? 1 : span >= 1 ? 2 : 3)
+
+/** 消掉 "-0.00" 这种负零 */
+const fmtNum = (v, d) => (Math.abs(v) < 0.5 * 10 ** -d ? 0 : v).toFixed(d)
 
 /** 从尾部取平均，算稳态值 */
 function tailAvg(arr, k) {
@@ -252,9 +290,47 @@ function tailAvg(arr, k) {
   return s / k
 }
 
+function spanOf(arr) {
+  let lo = Infinity
+  let hi = -Infinity
+  for (const v of arr) {
+    if (v < lo) lo = v
+    if (v > hi) hi = v
+  }
+  return hi - lo
+}
+
+/**
+ * 指令里"真正的阶跃"个数：0 = 恒定（保持），1 = 单阶跃，≥2 = 往复/多段（跟踪）。
+ * 三次往复不是阶跃，用超调/调节时间去评它只会得出无意义的数。
+ */
+export function countEdges(cmd) {
+  if (!cmd || cmd.length < 3) return 0
+  const span = spanOf(cmd)
+  if (!(span > 0)) return 0
+  const th = Math.max(span * 0.02, 1e-9)
+  let edges = 0
+  let last = cmd[0]
+  let stable = 0
+  for (let i = 1; i < cmd.length; i++) {
+    if (Math.abs(cmd[i] - last) > th) {
+      if (stable >= 2) { edges++; stable = 0 }
+      last = cmd[i]
+    } else stable++
+  }
+  return edges
+}
+
+/** 该组数据该用哪种指标：step / hold / track */
+export function modeOf(cmd) {
+  const e = countEdges(cmd)
+  if (e >= 2) return 'track'
+  return e === 1 ? 'step' : 'hold'
+}
+
 /**
  * 阶跃响应指标：超调、调节时间(±2%)、稳态误差、纹波。
- * cmd 可以为 null（纯测量：没有目标就没有超调/调节时间/稳态误差）。
+ * cmd 可以为 null；指令没有真正跳变时超调/调节时间返回 null。
  */
 export function analyze(t, cmd, act) {
   const n = act?.length ?? 0
@@ -264,21 +340,23 @@ export function analyze(t, cmd, act) {
   const finalAct = tailAvg(act, tail)
   const finalCmd = cmd && cmd.length === n ? tailAvg(cmd, tail) : null
 
-  const step = finalCmd == null ? 0 : finalCmd - cmd[0]
+  const cmdSpan = cmd && cmd.length === n ? spanOf(cmd) : 0
+  const hasStep = finalCmd != null && cmdSpan > Math.max(1e-9, Math.abs(finalCmd) * 0.001)
+  const step = hasStep ? finalCmd - cmd[0] : 0
   const absStep = Math.abs(step)
   const tol = Math.max(absStep * 0.02, 1e-9)
 
   let overshootPct = null
-  if (finalCmd != null) {
+  if (hasStep) {
     let peak = act[0]
     for (const v of act) {
       if (step >= 0 ? v > peak : v < peak) peak = v
     }
-    if (absStep > 0) overshootPct = ((peak - finalCmd) / step) * 100
+    overshootPct = ((peak - finalCmd) / step) * 100
   }
 
   let settleTimeS = null
-  if (finalCmd != null) {
+  if (hasStep) {
     let last = -1
     for (let i = n - 1; i >= 0; i--) {
       if (Math.abs(act[i] - finalCmd) > tol) { last = i; break }
@@ -299,6 +377,7 @@ export function analyze(t, cmd, act) {
   }
 
   return {
+    hasStep,
     finalCmd,
     finalAct,
     ssErr: finalCmd == null ? null : finalAct - finalCmd,
@@ -309,13 +388,45 @@ export function analyze(t, cmd, act) {
   }
 }
 
+/**
+ * 保持 / 跟踪指标：误差统计量。
+ * 保持（指令恒定）= 抗扰动的偏差；跟踪（往复/多段）= 跟随误差。
+ */
+export function analyzeError(cmd, act) {
+  const n = act?.length ?? 0
+  if (n < 4) throw new Error('数据太少，至少需要 4 个采样点')
+  const tail = Math.min(n, Math.max(3, Math.round(n * 0.15)))
+
+  let sum = 0
+  let absSum = 0
+  let sq = 0
+  let mx = 0
+  for (let i = 0; i < n; i++) {
+    const e = cmd && cmd.length === n ? act[i] - cmd[i] : act[i]
+    sum += e
+    absSum += Math.abs(e)
+    sq += e * e
+    if (Math.abs(e) > mx) mx = Math.abs(e)
+  }
+
+  let mn = Infinity
+  let hx = -Infinity
+  for (let i = n - tail; i < n; i++) {
+    if (act[i] < mn) mn = act[i]
+    if (act[i] > hx) hx = act[i]
+  }
+
+  return {
+    meanErr: sum / n,
+    mae: absSum / n,
+    maxAbs: mx,
+    rms: Math.sqrt(sq / n),
+    ripple: hx - mn,
+    samples: n,
+  }
+}
+
 /* ------------------------------------------------------------------ 指标表 */
-
-const digitsFor = (span) => (span >= 100 ? 0 : span >= 10 ? 1 : span >= 1 ? 2 : 3)
-const xDigitsFor = (span) => (span >= 20 ? 0 : span >= 5 ? 1 : span >= 1 ? 2 : 3)
-
-/** 消掉 "-0.00" 这种负零 */
-const fmtNum = (v, d) => (Math.abs(v) < 0.5 * 10 ** -d ? 0 : v).toFixed(d)
 
 function metricCell(v, unit, limit, d) {
   if (v == null || !Number.isFinite(v)) return '—'
@@ -324,7 +435,7 @@ function metricCell(v, unit, limit, d) {
 }
 
 /**
- * 指标 markdown 表。
+ * 阶跃指标表。
  * rows: [{ label, unit, metrics }]，label 是环节名（单轮时）或数据名（多轮对比时）。
  */
 export function renderMetricsTable(rows) {
@@ -347,7 +458,31 @@ export function renderMetricsTable(rows) {
   ].join('\n')
 }
 
-/** 面板右上角的一句话摘要 */
+/**
+ * 保持 / 跟踪指标表。
+ * rows: [{ label, unit, error }]
+ */
+export function renderErrorTable(rows, { rms = false } = {}) {
+  const head = ['环节 / 数据', '平均|误差|', ...(rms ? ['RMS'] : []), '最大|误差|', '纹波（峰峰）', '采样点']
+  const body = rows.map(({ label, unit, error: m }) => {
+    const s = specFor(unit)
+    return [
+      label,
+      metricCell(m.mae, unit, s.err, 2),
+      ...(rms ? [metricCell(m.rms, unit, s.err, 2)] : []),
+      metricCell(m.maxAbs, unit, s.err, 1),
+      metricCell(m.ripple, unit, s.ripple, 1),
+      String(m.samples),
+    ]
+  })
+  return [
+    `| ${head.join(' | ')} |`,
+    `| ${head.map(() => '---').join(' | ')} |`,
+    ...body.map((r) => `| ${r.join(' | ')} |`),
+  ].join('\n')
+}
+
+/** 面板右上角的一句话摘要（阶跃） */
 export function summaryNote(m, unit) {
   const parts = []
   if (m.overshootPct != null) parts.push(`超调 ${fmtNum(m.overshootPct, 1)}%`)
@@ -355,6 +490,11 @@ export function summaryNote(m, unit) {
   if (m.ssErr != null) parts.push(`稳态误差 ${fmtNum(m.ssErr, 2)} ${unit}`)
   parts.push(`纹波 ${fmtNum(m.ripple, 1)} ${unit}`)
   return parts.join(' · ')
+}
+
+/** 面板右上角的一句话摘要（保持 / 跟踪） */
+export function errorNote(m, unit) {
+  return `平均误差 ${fmtNum(m.mae, 2)} ${unit} · 最大误差 ${fmtNum(m.maxAbs, 2)} ${unit} · 纹波 ${fmtNum(m.ripple, 1)} ${unit}`
 }
 
 /* ------------------------------------------------------------------ 绘图 */
