@@ -245,6 +245,7 @@ export const MOTION = {
       {
         name: 'Vx + δ 定半径圆弧（左 / 右）',
         frame: 'δ=+15° 与 AA 55 00 C8 00 00 00 00 一起给（δ 按你的舵机协议）',
+        minusNote: 'δ=−15° + 同速前进（左弧 ↔ 右弧往复）',
         expect: 'dθ = v·tanδ / L_wb，半径 R = L_wb / tanδ',
         check: '实测半径与理论值误差 <20%；左右转向对称（正反 δ 半径一致）',
       },
@@ -259,6 +260,7 @@ export const MOTION = {
       {
         name: '原地打角（不给速度）',
         frame: '只给 δ=+15° / −15°',
+        minusNote: 'δ=−15°（反向打角）',
         expect: '前轮转到目标角，车不动',
         check: '实际转角与指令误差 <2°；左右限位不顶死、不嗡嗡响',
       },
@@ -333,16 +335,60 @@ export const MOTION = {
 
 /**
  * 运动功能测试方案：能力矩阵 + 组合项（主）+ 单轴项（冒烟）
+ *
+ * 所有项都按**往复式**跑（正向往返各 1.5 s，2 个来回，最后停车）：
+ * 一屏同时看到加速、稳态和换向冲击，比单程更容易暴露打滑与前馈不足。
  */
+
+/** 往复节拍（所有运动项共用） */
+export const RECIP = {
+  legMs: 1500,
+  pairs: 2,
+  stopFrame: 'AA 55 00 00 00 00 00 00',
+}
+
+/** AA 55 速度帧取反（Vx / Vy / ω 三个 int16 变号）；不是十六进制帧返回 null */
+export function negateFrame(frame) {
+  const bytes = String(frame ?? '').trim().split(/\s+/)
+  if (bytes.length !== 8 || bytes[0] !== 'AA' || bytes[1] !== '55') return null
+  if (!bytes.every((b) => /^[0-9A-Fa-f]{2}$/.test(b))) return null
+  const out = [bytes[0], bytes[1]]
+  for (let i = 2; i < 8; i += 2) {
+    const raw = parseInt(bytes[i] + bytes[i + 1], 16)
+    const signed = raw > 0x7FFF ? raw - 0x10000 : raw
+    const n = (-signed) & 0xFFFF
+    out.push(((n >> 8) & 0xFF).toString(16).toUpperCase().padStart(2, '0'))
+    out.push((n & 0xFF).toString(16).toUpperCase().padStart(2, '0'))
+  }
+  return out.join(' ')
+}
+
 export function motionPlan(chassisId, { inferred = false } = {}) {
   const ch = chassisById(chassisId);
   const m = MOTION[chassisId];
   if (!ch || !m) throw new Error(`未知底盘类型：${chassisId}`);
 
-  const out = [`# ${ch.zh} — 运动功能测试`, '', `> ${m.capability}`];
+  const reverseOf = (it) => negateFrame(it.frame) ?? it.minusNote ?? '反向同幅值';
+  const out = [`# ${ch.zh} — 运动功能测试（往复式）`, '', `> ${m.capability}`];
   if (inferred) out.push('', '> 底盘类型是**按源码推断**的；识别错了就显式传 `chassis`。');
 
-  out.push('', '## 能力矩阵', '', table(m.matrix, ['运动轴', '能否', '说明']));
+  out.push(
+    '',
+    '## 往复节拍（所有项都这样跑）',
+    '',
+    '```',
+    `0.0 s  正向    ${m.combos[0] ? m.combos[0].frame : '—'}`,
+    `${(RECIP.legMs / 1000).toFixed(1)} s  反向    ${m.combos[0] ? reverseOf(m.combos[0]) : '—'}`,
+    `${((RECIP.legMs * 2) / 1000).toFixed(1)} s  正向    …`,
+    `${((RECIP.legMs * 3) / 1000).toFixed(1)} s  反向    …`,
+    `${((RECIP.legMs * 4) / 1000).toFixed(1)} s  停车    ${RECIP.stopFrame}`,
+    '```',
+    '',
+    `每腿 ${(RECIP.legMs / 1000).toFixed(1)} s、${RECIP.pairs} 个来回（约 ${((RECIP.legMs * 4) / 1000).toFixed(0)} s）。往复一次就能同时看到加速、稳态与换向冲击，比单程更容易暴露打滑和前馈不足。`,
+    '',
+  );
+
+  out.push('## 能力矩阵', '', table(m.matrix, ['运动轴', '能否', '说明']));
   out.push(
     '',
     '## ① 组合工况（主测试，每轮都跑）',
@@ -350,15 +396,15 @@ export function motionPlan(chassisId, { inferred = false } = {}) {
     '> 能组合的就组合测：组合工况才会暴露轮间耦合、打滑与标定误差。',
     '',
     table(
-      m.combos.map((it, i) => [`C${i + 1}`, it.name, it.frame, it.expect, it.check]),
-      ['项', '运动', '指令（默认 AA 55 协议）', '期望', '验收'],
+      m.combos.map((it, i) => [`C${i + 1}`, it.name, it.frame, reverseOf(it), it.expect, it.check]),
+      ['项', '运动', '正向帧', '反向帧', '期望', '验收'],
     ),
     '',
     '## ② 单轴冒烟（首次上电、或改了符号 / 量纲之后）',
     '',
     table(
-      m.singles.map((it, i) => [`S${i + 1}`, it.name, it.frame, it.expect, it.check]),
-      ['项', '运动', '指令（默认 AA 55 协议）', '期望', '验收'],
+      m.singles.map((it, i) => [`S${i + 1}`, it.name, it.frame, reverseOf(it), it.expect, it.check]),
+      ['项', '运动', '正向帧', '反向帧', '期望', '验收'],
     ),
   );
 
@@ -377,9 +423,10 @@ export function motionPlan(chassisId, { inferred = false } = {}) {
     'chassis_tune(stage: "chart", dataFile: "<csv>", gains: "<本轮参数>")',
     '```',
     '',
-    '- 轮速看**跟踪指标**（往复/多段指令自动切换）：MAE / RMS / 最大误差',
+    '- 往复数据里指令有多次换向，图表会自动按**跟踪指标**评（MAE / RMS / 最大误差）',
     '- 航向看**保持指标**：平移时扰动应 < 5°',
     '- 每轮都会追加到工程根的 `pid-charts/tune-log.csv`',
+    '- 想走「不达标就重测、最多 5 轮」的自动迭代，用 `stage="trial"`',
   );
   return out.join('\n');
 }
@@ -393,11 +440,11 @@ export function motionSummary(chassisId) {
     ...m.singles.map((it) => [it.name, '单轴（冒烟）']),
   ];
   return [
-    '### 该底盘能测的运动项',
+    '### 该底盘能测的运动项（全部往复式）',
     '',
     table(rows, ['运动项', '类型']),
     '',
-    `> 详细指令、期望与验收：\`chassis_tune(stage="motion", chassis="${chassisId}")\`。`,
+    `> 详细指令（含正/反向帧与往复节拍）、期望与验收：\`chassis_tune(stage="motion", chassis="${chassisId}")\`。`,
   ].join('\n');
 }
 
@@ -420,11 +467,12 @@ export function renderPrinciples(title = '调参铁律（先看这个）') {
   return [`## ${title}`, '', ...PRINCIPLES.map((p) => `- ${p}`)].join('\n')
 }
 
-/** 每个阶段结束都要走一遍：采数据 → 出图 → 看指标 */
+/** 每个阶段结束都要走一遍：往复采集 → 出图 → 看指标 */
 const POST_RUN = [
-  '采一段**阶跃**响应（0 → 100 RPM，至少 1 s），存成 CSV：通用表头 `t_s,target,actual`，或直接用固件遥测 `t_s,YawT,YawNow,…,T1,A1,…`（没表头的原始行也认）。',
+  '采一段**往复**数据（不是单阶跃）：正向 1.5 s → 反向 1.5 s，重复 2 个来回，最后停车。往复一屏就能同时看到加速、稳态与换向冲击，比单程更容易暴露打滑与前馈不足。',
+  '存成 CSV：通用表头 `t_s,target,actual`，或直接用固件遥测 `t_s,YawT,YawNow,…,T1,A1,…`（没带表头的原始行也认）。',
   '调 `chassis_tune`：`stage=chart`、`dataFile=<csv>`、`gains="Kp=0.30, Ki=0.03, Kd=0"`；多个 CSV 用逗号分隔即可做「调前 / 调后」对比。',
-  '把生成的 SVG 展示给用户，并抄下指标：不达标就回到本阶段的「步骤」继续改**参数**，不要改代码。',
+  '把生成的 SVG 展示给用户，并抄下指标：不达标就回到本阶段的「步骤」继续改**参数**，不要改代码。往复数据会自动用跟踪指标（MAE/RMS/最大误差）；要单独看超调/调节时间，再补一次单阶跃。',
   '图和记录都由插件自己收进**工程根自动创建的 `pid-charts/` 文件夹**（不存在就建，不用你先建也不用传目录）；`tune-log.csv` 每轮追加一行，下一轮出图会自动带上历史，收敛过程一眼可见。',
 ]
 

@@ -222,6 +222,10 @@ for (const id of ['mecanum', 'diff-2wheel', 'diff-4wheel', 'ackermann', 'swerve'
 }
 check('麦轮有 X/Y/ω 三轴', ['Vx 前后', 'Vy 横移', 'ω 自转'].every((s) => motion.mecanum.includes(s)))
 check('麦轮有全向组合项', motion.mecanum.includes('Vx + Vy + ω'))
+check('motion 输出往复节拍', motion.mecanum.includes('往复节拍') && motion.mecanum.includes('反向帧'))
+const { negateFrame } = await import('../content.js')
+check('AA 55 帧取反正确', negateFrame('AA 55 00 C8 00 C8 00 30') === 'AA 55 FF 38 FF 38 FF D0')
+check('阿克曼有反向说明', motion.ackermann.includes('δ=−15°'))
 check('差速没有横移', motion['diff-2wheel'].includes('结构上做不到') && !motion['diff-2wheel'].includes('Vy 横移 | ✅'))
 check('差速有 Vx+ω 弧线', motion['diff-2wheel'].includes('Vx + ω 弧线'))
 check('阿克曼说明不能原地转', motion.ackermann.includes('不能原地转'))
