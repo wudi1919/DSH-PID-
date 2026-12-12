@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Chassis PID tuning",
-    "description": "Say \"start closed-loop auto tuning\" and go: scans a project to identify each motor (drive or steer), checks the six interfaces auto tuning needs and states what is missing before touching any code, then lets you choose where to start — full flow, a single loop, one motor's first two loops, or skip the angle loop. Covers mecanum, differential (2 or 4 wheels), Ackermann and swerve.",
+    "description": "Say \"start closed-loop auto tuning\" and go: scans a project to identify each motor (drive or steer), checks the six interfaces auto tuning needs and states what is missing. Two hard rules — change parameters, not code; if code really must change, produce a change proposal and wait for approval. Then it gives the tuning plan for the chosen loop and, after every round, stage=chart renders a line chart (target vs actual, overshoot, settling time, steady-state error, ripple); the plugin creates the project's pid-charts/ folder and collects every chart and the tuning log there. Covers mecanum, differential (2 or 4 wheels), Ackermann and swerve.",
     "detail": "docs/DETAIL.md"
   }
 }

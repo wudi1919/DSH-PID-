@@ -91,6 +91,33 @@ export const CHASSIS = [
 ];
 
 /* --------------------------------------------------------------------------
+ * 硬约束：先参数后程序 + 每轮出图
+ *
+ * 这两条写在每份输出的开头/结尾，工具描述里也有一份。
+ * 调参现场最常见的事故就是「指标不达标 → 顺手改控制代码」，之后既说不清
+ * 是哪一步起的作用，也把原本能用的逻辑改坏了。
+ * ------------------------------------------------------------------------ */
+
+export const PRINCIPLES = [
+  '**先参数、后程序**：整定只允许改参数 —— PID 增益、前馈、输出限幅、死区、滤波系数、编码器 CPR、轮径 R、轴距 L / 轮距 W、布局标志 X/O、速率环系数。控制逻辑、调度、数据结构一律不动。',
+  '**排查顺序**：参数是否真的生效（改了没编译 / 没下发成功）→ 量纲与单位是否一致（RPM vs rad/s、counts vs mm）→ 编码器与 IMU 数据是否正常 → 最后才怀疑逻辑。',
+  '**必须改程序时先出报告**：写清「现象与证据 → 要改的文件:函数 → 具体改法（只增不改、不动现有逻辑）→ 风险与是否需要重烧」，等用户明确同意后再动手。',
+  '**每轮调完必须出图**：用 `chassis_tune(stage=chart, dataFile=…)` 生成折线图 + 指标（超调 / 调节时间 / 稳态误差 / 纹波），贴给用户当这一轮的验收证据；不达标就继续调参数。',
+]
+
+export function renderPrinciples(title = '调参铁律（先看这个）') {
+  return [`## ${title}`, '', ...PRINCIPLES.map((p) => `- ${p}`)].join('\n')
+}
+
+/** 每个阶段结束都要走一遍：采数据 → 出图 → 看指标 */
+const POST_RUN = [
+  '采一段**阶跃**响应（0 → 100 RPM，至少 1 s），存成 CSV：通用表头 `t_s,target,actual`，或直接用固件遥测 `t_s,YawT,YawNow,…,T1,A1,…`（没表头的原始行也认）。',
+  '调 `chassis_tune`：`stage=chart`、`dataFile=<csv>`、`gains="Kp=0.30, Ki=0.03, Kd=0"`；多个 CSV 用逗号分隔即可做「调前 / 调后」对比。',
+  '把生成的 SVG 展示给用户，并抄下指标：不达标就回到本阶段的「步骤」继续改**参数**，不要改代码。',
+  '图和记录都由插件自己收进**工程根自动创建的 `pid-charts/` 文件夹**（不存在就建，不用你先建也不用传目录）；`tune-log.csv` 每轮追加一行，下一轮出图会自动带上历史，收敛过程一眼可见。',
+]
+
+/* --------------------------------------------------------------------------
  * 各阶段的通用调参步骤（与底盘类型无关的部分）
  * ------------------------------------------------------------------------ */
 
@@ -399,6 +426,8 @@ function renderStage(stage, chassis) {
     for (const a of c.accept) lines.push(`- ${a}`);
     lines.push('', '**常见坑**', '');
     for (const p of c.pitfalls) lines.push(`- ${p}`);
+    lines.push('', '**调完必做：出图验收**', '');
+    POST_RUN.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
   }
 
   const bc = BY_CHASSIS[chassis.id];
@@ -431,6 +460,8 @@ export function guide(chassisId, stageId) {
     `> ${ch.en} · ${ch.freeDirections}`,
     '',
     ch.extra,
+    '',
+    renderPrinciples(),
     '',
     renderStage(st, ch),
   ];
@@ -484,5 +515,7 @@ export function roadmap(chassisId) {
   }
 
   out.push('', '> 每一步调完再进下一步。上层环的问题经常是下层环没调好。');
+  out.push('', renderPrinciples());
+  out.push('', '> 每轮调完都出图：`chassis_tune(stage=chart, dataFile=<csv>, gains="Kp=…, Ki=…, Kd=…")`。');
   return out.join('\n');
 }

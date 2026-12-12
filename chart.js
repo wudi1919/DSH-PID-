@@ -1,0 +1,502 @@
+/**
+ * 遥测解析 + 折线图渲染（纯 JS、零依赖）。
+ *
+ * 输入（自动识别，按顺序试）：
+ *   1. 固件原始遥测：`t_s,YawT,YawNow,pid_out,rate_damp,wz,T1,A1,…,T4,A4`
+ *      —— 没有表头的 13 列、VOFA+ FireWater 的 `名字:数值,…` 也认
+ *   2. 通用调参记录：表头含 t / target / actual（也认 指令 / 实测 / 反馈）
+ *   3. JSON：`{time:[],target:[],actual:[]}` 或 `{t:[],YawT:[],YawNow:[],…}`
+ *
+ * 输出：多面板 SVG 折线图（航向环 / 每个轮速环各一个面板）+ 阶跃指标。
+ * 本文件只解析与绘图，不读写工程源码。
+ */
+
+/* ------------------------------------------------------------------ 解析 */
+
+const NUM_RE = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/
+
+const numOf = (v) => {
+  const s = String(v).trim()
+  return NUM_RE.test(s) ? Number(s) : NaN
+}
+
+/** 固件原始遥测的默认列序（navigation 等麦轮/差速固件通用） */
+export const TELEMETRY_FIELDS = [
+  'YawT', 'YawNow', 'pid_out', 'rate_damp', 'wz',
+  'T1', 'A1', 'T2', 'A2', 'T3', 'A3', 'T4', 'A4',
+]
+
+const TIME_RE = /^(?:t|time|t_s|ts|time_s|秒|时间|时刻)$/i
+const TIME_MS_RE = /^(?:ms|t_ms|time_ms|毫秒|时间_ms)$/i
+
+const COLUMN_ALIASES = {
+  target: ['target', 'cmd', 'setpoint', 'ref', '目标', '指令', '给定'],
+  actual: ['actual', 'measured', 'measure', 'feedback', 'rpm', 'speed', '实测', '实际', '反馈', '转速'],
+}
+
+/** 从表头里认时间列；顺便统一成秒 */
+function timeFromHeader(header, body) {
+  const idx = header.findIndex((h) => TIME_RE.test(h) || TIME_MS_RE.test(h))
+  if (idx < 0) return { t: null, tIdx: -1 }
+  const t = body.map((r) => r[idx])
+  if (TIME_MS_RE.test(header[idx])) for (let i = 0; i < t.length; i++) t[i] /= 1000
+  return { t, tIdx: idx }
+}
+
+function fromHeader(header, body) {
+  const { t, tIdx } = timeFromHeader(header, body)
+  const channels = new Map()
+  header.forEach((h, i) => {
+    if (i !== tIdx) channels.set(h, body.map((r) => r[i]))
+  })
+  return { t, channels }
+}
+
+function fromPositional(body, width) {
+  if (width === TELEMETRY_FIELDS.length) {
+    const channels = new Map()
+    TELEMETRY_FIELDS.forEach((name, i) => channels.set(name, body.map((r) => r[i])))
+    return { t: null, channels }
+  }
+  if (width === 2) {
+    return { t: body.map((r) => r[0]), channels: new Map([['actual', body.map((r) => r[1])]]) }
+  }
+  if (width === 3) {
+    return {
+      t: body.map((r) => r[0]),
+      channels: new Map([
+        ['target', body.map((r) => r[1])],
+        ['actual', body.map((r) => r[2])],
+      ]),
+    }
+  }
+  const channels = new Map()
+  for (let i = 0; i < width; i++) channels.set(`col${i}`, body.map((r) => r[i]))
+  return { t: null, channels }
+}
+
+/** VOFA+ FireWater：`YawT:0.0,YawNow:0.1,…` */
+function parseFireWater(lines) {
+  const names = []
+  const records = []
+  for (const line of lines) {
+    const rec = new Map()
+    for (const pair of line.split(/[,;]/)) {
+      const m = /^([^:]+):([^,;]*)$/.exec(pair.trim())
+      if (!m) continue
+      const name = m[1].trim()
+      if (!name) continue
+      if (!names.includes(name)) names.push(name)
+      if (!rec.has(name)) rec.set(name, numOf(m[2]))
+    }
+    if (rec.size) records.push(rec)
+  }
+  const channels = new Map(names.map((n) => [n, []]))
+  const last = new Map()
+  for (const rec of records) {
+    for (const n of names) {
+      let v = rec.has(n) ? rec.get(n) : (last.get(n) ?? 0)
+      if (Number.isNaN(v)) v = last.get(n) ?? 0
+      last.set(n, v)
+      channels.get(n).push(v)
+    }
+  }
+  return { t: null, channels }
+}
+
+function parseJson(text) {
+  const j = JSON.parse(text)
+  if (Array.isArray(j)) {
+    const rows = j.map((r) => (Array.isArray(r) ? r.map(numOf) : [numOf(r)]))
+    const width = rows.reduce((w, r) => Math.max(w, r.length), 0)
+    return fromPositional(rows, width)
+  }
+  if (!j || typeof j !== 'object') throw new Error('JSON 需要是对象或数组')
+  const tKey = ['time', 't', 't_s', 'ts'].find((k) => Array.isArray(j[k]))
+  const t = tKey ? j[tKey].map(numOf) : null
+  const channels = new Map()
+  for (const [k, v] of Object.entries(j)) {
+    if (k === tKey || !Array.isArray(v)) continue
+    channels.set(k, v.map(numOf))
+  }
+  if (!channels.size) {
+    throw new Error('JSON 里没有数组形式的通道（示例：{"time":[…],"target":[…],"actual":[…] }）')
+  }
+  return { t, channels }
+}
+
+/** 各通道等长、至少 4 点 */
+function align(out) {
+  const lens = [...out.channels.values()].map((a) => a.length)
+  const n = out.t ? Math.min(out.t.length, ...lens) : Math.min(...lens)
+  if (!Number.isFinite(n) || n < 4) throw new Error(`有效采样点只有 ${n || 0} 个，至少需要 4 个`)
+  if (out.t && out.t.length !== n) out.t = out.t.slice(0, n)
+  for (const [k, a] of out.channels) if (a.length !== n) out.channels.set(k, a.slice(0, n))
+  return out
+}
+
+/**
+ * 文本 → { t, channels }
+ * t：时间列（秒），没有就是 null；channels：Map<列名, number[]>
+ */
+export function parseTelemetry(text, ext = '') {
+  const raw = String(text ?? '').replace(/^\uFEFF/, '')
+  const lines = raw.split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#') && !l.startsWith('//') && !l.startsWith(';'))
+  if (!lines.length) throw new Error('数据文件是空的')
+
+  if (ext === '.json' || /^[[{]/.test(lines[0])) return align(parseJson(lines.join('\n')))
+  if (/^[^,;:\t]+\s*:\s*[-+.\d]/.test(lines[0])) return align(parseFireWater(lines))
+
+  const delim = [',', '\t', ';'].find((d) => lines[0].includes(d)) ?? ','
+  const cells = lines.map((l) => l.split(delim).map((s) => s.trim()))
+  const header = cells[0].some((c) => Number.isNaN(numOf(c))) ? cells[0] : null
+  const body = (header ? cells.slice(1) : cells).map((r) => r.map(numOf))
+  if (!body.length) throw new Error('只有表头，没有数据行')
+
+  const bad = body.findIndex((r) => r.some((v) => !Number.isFinite(v)))
+  if (bad >= 0) {
+    const shown = (header ? cells[bad + 1] : cells[bad]).join(delim)
+    throw new Error(`第 ${bad + 1} 行有非数字内容：${shown}`)
+  }
+
+  const width = body.reduce((w, r) => Math.max(w, r.length), 0)
+  return align(header ? fromHeader(header, body) : fromPositional(body, width))
+}
+
+/* -------------------------------------------------------------- 通道分组 */
+
+/** 表头别名 → 实际列名（大小写不敏感） */
+function pickAlias(channels, names) {
+  for (const want of names) {
+    for (const key of channels.keys()) {
+      if (key.toLowerCase() === want.toLowerCase()) return key
+    }
+  }
+  return null
+}
+
+/**
+ * 把通道拆成"要调的环"：航向环 / 每个轮速环 / 通用 target-actual。
+ * wheel：'all'（默认）或 1..6，只看某个轮子。
+ */
+export function buildGroups(t, channels, { wheel = 'all' } = {}) {
+  const get = (name) => channels.get(name)
+  const groups = []
+
+  const onlyWheel = wheel != null && wheel !== 'all'
+
+  if (get('YawT') && get('YawNow') && !onlyWheel) {
+    groups.push({ id: 'heading', title: '航向环 YawT / YawNow', unit: '°', cmd: get('YawT'), act: get('YawNow') })
+  }
+
+  const wheels = []
+  for (let i = 1; i <= 6; i++) if (get(`T${i}`) && get(`A${i}`)) wheels.push(i)
+  const want = wheel == null || wheel === 'all'
+    ? wheels
+    : wheels.filter((i) => String(i) === String(wheel))
+  for (const i of want.length ? want : wheels) {
+    groups.push({
+      id: `wheel${i}`,
+      title: `M${i} 轮速 T${i} / A${i}`,
+      unit: 'RPM',
+      cmd: get(`T${i}`),
+      act: get(`A${i}`),
+    })
+  }
+
+  if (!groups.length) {
+    const target = pickAlias(channels, COLUMN_ALIASES.target)
+    const actual = pickAlias(channels, COLUMN_ALIASES.actual)
+    if (actual) {
+      groups.push({
+        id: 'main',
+        title: target ? `${target} / ${actual}` : actual,
+        unit: 'RPM',
+        cmd: target ? channels.get(target) : null,
+        act: channels.get(actual),
+      })
+    }
+  }
+
+  if (!groups.length) {
+    const wz = get('wz')
+    if (wz) groups.push({ id: 'wz', title: '角速度 wz（rad/s）', unit: 'rad/s', cmd: null, act: wz })
+  }
+
+  if (!groups.length) {
+    throw new Error(
+      `认不出可画的通道（现有列：${[...channels.keys()].join('、') || '无'}）。`
+      + '需要 target/actual，或固件遥测的 YawT/YawNow、T1..A4',
+    )
+  }
+  return groups
+}
+
+/* ------------------------------------------------------------------ 指标 */
+
+/** 各量纲的验收门限（与 content.js 的 accept 对齐） */
+const SPEC = {
+  RPM: { ssErr: 2, overshoot: 15, settle: 0.5, ripple: 10 },
+  '°': { ssErr: 2, overshoot: 15, settle: 1.5, ripple: 2 },
+  'rad/s': { ssErr: 0.05, overshoot: 15, settle: 1.5, ripple: 0.1 },
+}
+
+const specFor = (unit) => SPEC[unit] ?? { ssErr: 2, overshoot: 15, settle: 1.5, ripple: 2 }
+
+/** 从尾部取平均，算稳态值 */
+function tailAvg(arr, k) {
+  let s = 0
+  for (let i = arr.length - k; i < arr.length; i++) s += arr[i]
+  return s / k
+}
+
+/**
+ * 阶跃响应指标：超调、调节时间(±2%)、稳态误差、纹波。
+ * cmd 可以为 null（纯测量：没有目标就没有超调/调节时间/稳态误差）。
+ */
+export function analyze(t, cmd, act) {
+  const n = act?.length ?? 0
+  if (n < 4) throw new Error('数据太少，至少需要 4 个采样点')
+
+  const tail = Math.min(n, Math.max(3, Math.round(n * 0.15)))
+  const finalAct = tailAvg(act, tail)
+  const finalCmd = cmd && cmd.length === n ? tailAvg(cmd, tail) : null
+
+  const step = finalCmd == null ? 0 : finalCmd - cmd[0]
+  const absStep = Math.abs(step)
+  const tol = Math.max(absStep * 0.02, 1e-9)
+
+  let overshootPct = null
+  if (finalCmd != null) {
+    let peak = act[0]
+    for (const v of act) {
+      if (step >= 0 ? v > peak : v < peak) peak = v
+    }
+    if (absStep > 0) overshootPct = ((peak - finalCmd) / step) * 100
+  }
+
+  let settleTimeS = null
+  if (finalCmd != null) {
+    let last = -1
+    for (let i = n - 1; i >= 0; i--) {
+      if (Math.abs(act[i] - finalCmd) > tol) { last = i; break }
+    }
+    // 调节时间从「指令开始动」那一刻算，不含阶跃前的等待段
+    let first = 0
+    for (let i = 0; i < n; i++) {
+      if (Math.abs(cmd[i] - cmd[0]) > tol) { first = i; break }
+    }
+    settleTimeS = t && t.length === n ? t[Math.min(last + 1, n - 1)] - t[first] : last + 1 - first
+  }
+
+  let mn = Infinity
+  let mx = -Infinity
+  for (let i = n - tail; i < n; i++) {
+    if (act[i] < mn) mn = act[i]
+    if (act[i] > mx) mx = act[i]
+  }
+
+  return {
+    finalCmd,
+    finalAct,
+    ssErr: finalCmd == null ? null : finalAct - finalCmd,
+    overshootPct,
+    settleTimeS,
+    ripple: mx - mn,
+    samples: n,
+  }
+}
+
+/* ------------------------------------------------------------------ 指标表 */
+
+const digitsFor = (span) => (span >= 100 ? 0 : span >= 10 ? 1 : span >= 1 ? 2 : 3)
+const xDigitsFor = (span) => (span >= 20 ? 0 : span >= 5 ? 1 : span >= 1 ? 2 : 3)
+
+/** 消掉 "-0.00" 这种负零 */
+const fmtNum = (v, d) => (Math.abs(v) < 0.5 * 10 ** -d ? 0 : v).toFixed(d)
+
+function metricCell(v, unit, limit, d) {
+  if (v == null || !Number.isFinite(v)) return '—'
+  const ok = Math.abs(v) <= limit
+  return `${ok ? '✅' : '⚠️'} ${fmtNum(v, d)} ${unit}`
+}
+
+/**
+ * 指标 markdown 表。
+ * rows: [{ label, unit, metrics }]，label 是环节名（单轮时）或数据名（多轮对比时）。
+ */
+export function renderMetricsTable(rows) {
+  const head = ['环节 / 数据', '稳态误差', '超调', '调节时间 (±2%)', '纹波（峰峰）', '采样点']
+  const body = rows.map(({ label, unit, metrics: m }) => {
+    const s = specFor(unit)
+    return [
+      label,
+      metricCell(m.ssErr, unit, s.ssErr, 2),
+      metricCell(m.overshootPct, '%', s.overshoot, 1),
+      metricCell(m.settleTimeS, 's', s.settle, 2),
+      metricCell(m.ripple, unit, s.ripple, 1),
+      String(m.samples),
+    ]
+  })
+  return [
+    `| ${head.join(' | ')} |`,
+    `| ${head.map(() => '---').join(' | ')} |`,
+    ...body.map((r) => `| ${r.join(' | ')} |`),
+  ].join('\n')
+}
+
+/** 面板右上角的一句话摘要 */
+export function summaryNote(m, unit) {
+  const parts = []
+  if (m.overshootPct != null) parts.push(`超调 ${fmtNum(m.overshootPct, 1)}%`)
+  if (m.settleTimeS != null) parts.push(`调节 ${fmtNum(m.settleTimeS, 2)}s`)
+  if (m.ssErr != null) parts.push(`稳态误差 ${fmtNum(m.ssErr, 2)} ${unit}`)
+  parts.push(`纹波 ${fmtNum(m.ripple, 1)} ${unit}`)
+  return parts.join(' · ')
+}
+
+/* ------------------------------------------------------------------ 绘图 */
+
+export const PALETTE = ['#2563eb', '#dc2626', '#16a34a', '#f59e0b', '#7c3aed', '#0891b2']
+
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))
+
+const textWidth = (s) => [...String(s)].reduce((w, c) => w + (c.charCodeAt(0) > 255 ? 12 : 7), 0)
+
+function extent(arr) {
+  let mn = Infinity
+  let mx = -Infinity
+  for (const v of arr) {
+    if (v < mn) mn = v
+    if (v > mx) mx = v
+  }
+  return [mn, mx]
+}
+
+/**
+ * 多面板折线图。
+ * panels: [{ title, unit, notes, series: [{ name, color, dash, width, xs, values }] }]
+ */
+export function renderChart({ panels, title = 'PID 调参结果', subtitle = '', xLabel = 't (s)' }) {
+  const clean = (panels ?? []).map((p) => ({
+    ...p,
+    series: (p.series ?? [])
+      .filter((s) => s && Array.isArray(s.values) && s.values.length)
+      .map((s) => ({
+        ...s,
+        xs: Array.isArray(s.xs) && s.xs.length === s.values.length
+          ? s.xs
+          : s.values.map((_, i) => i),
+      })),
+  })).filter((p) => p.series.length)
+  if (!clean.length) throw new Error('没有可画的数据')
+
+  const W = 1000
+  const L = 84
+  const R = 190
+  const PW = W - L - R
+  const narrow = clean.length > 3
+  const PH = narrow ? 236 : 300
+  const GAP = narrow ? 44 : 56
+  const HEAD = subtitle ? 116 : 92
+  const H = HEAD + clean.length * PH + (clean.length - 1) * GAP + 56
+
+  const out = [`<rect width="${W}" height="${H}" fill="#ffffff"/>`]
+  out.push(`<text x="${L}" y="40" font-size="20" font-weight="600" fill="#0f172a">${esc(title)}</text>`)
+  if (subtitle) out.push(`<text x="${L}" y="66" font-size="13" fill="#475569">${esc(subtitle)}</text>`)
+
+  clean.forEach((p, pi) => {
+    const top = HEAD + pi * (PH + GAP)
+    const plotTop = top + 56
+    const plotH = PH - 60
+    const plotBottom = plotTop + plotH
+    const unit = p.unit ?? ''
+
+    const xsAll = []
+    const vsAll = []
+    for (const s of p.series) {
+      for (const v of s.xs) xsAll.push(v)
+      for (const v of s.values) vsAll.push(v)
+    }
+    const [xMin, xMax] = extent(xsAll)
+    let [yMin, yMax] = extent(vsAll)
+    const yPad = (yMax - yMin) * 0.14 || Math.max(Math.abs(yMax), 1) * 0.15
+    yMin -= yPad
+    yMax += yPad
+    const xSpan = xMax - xMin || 1
+    const ySpan = yMax - yMin || 1
+    const xd = xDigitsFor(xSpan)
+    const yd = digitsFor(ySpan)
+
+    const X = (v) => L + ((v - xMin) / xSpan) * PW
+    const Y = (v) => plotTop + plotH - ((v - yMin) / ySpan) * plotH
+
+    const g = []
+    g.push(`<text x="${L}" y="${top + 24}" font-size="15" font-weight="600" fill="#0f172a">${esc(p.title ?? '')}</text>`)
+    if (p.notes) {
+      g.push(`<text x="${L + PW}" y="${top + 24}" text-anchor="end" font-size="12" fill="#64748b">${esc(p.notes)}</text>`)
+    }
+
+    // 图例
+    let lx = L
+    p.series.forEach((s, si) => {
+      const color = s.color ?? PALETTE[si % PALETTE.length]
+      const dash = s.dash ? ` stroke-dasharray="${s.dash}"` : ''
+      g.push(`<line x1="${lx.toFixed(1)}" y1="${top + 45}" x2="${(lx + 22).toFixed(1)}" y2="${top + 45}" stroke="${color}" stroke-width="3"${dash}/>`)
+      g.push(`<text x="${(lx + 28).toFixed(1)}" y="${top + 49}" font-size="12" fill="#334155">${esc(s.name ?? '')}</text>`)
+      lx += 40 + textWidth(s.name ?? '')
+    })
+
+    // 横向网格 + y 刻度
+    for (let i = 0; i <= 4; i++) {
+      const v = yMin + (ySpan * i) / 4
+      const y = Y(v)
+      g.push(`<line x1="${L}" y1="${y.toFixed(1)}" x2="${L + PW}" y2="${y.toFixed(1)}" stroke="${i === 0 ? '#94a3b8' : '#e2e8f0'}" stroke-width="1"/>`)
+      g.push(`<text x="${L - 12}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="#64748b">${fmtNum(v, yd)}</text>`)
+    }
+    // 纵向网格 + x 刻度
+    for (let i = 0; i <= 6; i++) {
+      const v = xMin + (xSpan * i) / 6
+      const x = X(v)
+      g.push(`<line x1="${x.toFixed(1)}" y1="${plotTop}" x2="${x.toFixed(1)}" y2="${plotBottom}" stroke="${i === 0 ? '#94a3b8' : '#f1f5f9'}" stroke-width="1"/>`)
+      g.push(`<text x="${x.toFixed(1)}" y="${plotBottom + 20}" text-anchor="middle" font-size="12" fill="#64748b">${fmtNum(v, xd)}</text>`)
+    }
+    g.push(`<line x1="${L}" y1="${plotBottom}" x2="${L + PW}" y2="${plotBottom}" stroke="#94a3b8" stroke-width="1.2"/>`)
+    g.push(`<line x1="${L}" y1="${plotTop}" x2="${L}" y2="${plotBottom}" stroke="#94a3b8" stroke-width="1.2"/>`)
+
+    // 曲线
+    for (const [si, s] of p.series.entries()) {
+      const color = s.color ?? PALETTE[si % PALETTE.length]
+      const dash = s.dash ? ` stroke-dasharray="${s.dash}"` : ''
+      const d = s.values
+        .map((v, i) => `${i ? 'L' : 'M'}${X(s.xs[i]).toFixed(1)},${Y(v).toFixed(1)}`)
+        .join(' ')
+      g.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${s.width ?? 2.2}"${dash}`
+        + ' stroke-linejoin="round" stroke-linecap="round"/>')
+    }
+
+    if (unit) {
+      g.push(`<text x="24" y="${(plotTop + plotH / 2).toFixed(1)}" text-anchor="middle" font-size="12" fill="#64748b"`
+        + ` transform="rotate(-90 24 ${(plotTop + plotH / 2).toFixed(1)})">${esc(unit)}</text>`)
+    }
+    out.push(g.join('\n  '))
+  })
+
+  out.push(`<text x="${L + PW / 2}" y="${H - 14}" text-anchor="middle" font-size="13" fill="#64748b">${esc(xLabel)}</text>`)
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Segoe UI, Microsoft YaHei, Helvetica, Arial, sans-serif">
+  ${out.join('\n  ')}
+</svg>`
+}
+
+/** 兼容旧调用：单面板 renderSvg({t, series, title, xLabel, yLabel}) */
+export function renderSvg({ t, series, title = 'PID 调参结果', xLabel = 't (s)', yLabel = 'RPM' }) {
+  const list = (series ?? []).filter((s) => s && Array.isArray(s.values) && s.values.length)
+  const xs = Array.isArray(t) && t.length ? t : list[0]?.values.map((_, i) => i) ?? []
+  return renderChart({
+    title,
+    xLabel,
+    panels: [{ title: yLabel, unit: yLabel, series: list.map((s) => ({ ...s, xs })) }],
+  })
+}

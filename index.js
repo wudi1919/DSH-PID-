@@ -5,17 +5,79 @@
  *
  * 用户说「启动闭环自动调试」时，用 stage=auto 探测工程：
  * 认出每个电机的功能、检查自动调参需要的接口是否齐备、给出从哪一步开始的选择菜单。
- * 缺接口时提示模型先征得用户同意再改工程。
+ *
+ * 两条硬约束（写进工具描述与每份输出）：
+ *   1. 只改参数、不改程序；确需改程序先出「修改建议报告」，等用户同意。
+ *   2. 每轮调完 PID 必须用 stage=chart 出折线图，作为这一轮的验收证据。
  */
 
-import { CHASSIS, STAGES, guide, roadmap } from './content.js'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { dirname, join, basename, extname } from 'node:path'
+import { CHASSIS, STAGES, guide, roadmap, renderPrinciples } from './content.js'
 import { probeProject, renderProbe, renderParams } from './detect.js'
 import { renderProtocol } from './protocol.js'
+import {
+  PALETTE,
+  analyze,
+  buildGroups,
+  parseTelemetry,
+  renderChart,
+  renderMetricsTable,
+  summaryNote,
+} from './chart.js'
 
 export const inject = ['tools']
 
 const CHASSIS_IDS = CHASSIS.map((c) => c.id)
-const STAGE_IDS = [...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol']
+const STAGE_IDS = [...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol', 'chart']
+
+const LOG_HEADER = '时间,数据文件,环节,参数,稳态误差,超调,调节时间,纹波,折线图'
+
+/** 本轮只改参数的提醒，贴在所有 stage=chart 输出的末尾 */
+const CONSTRAINT = '> 约束：本轮只改参数、不改程序。确实要改程序（缺接口/量纲错/逻辑缺陷）时，先给用户「修改建议报告」——现象证据、文件:函数、改法、风险——等确认后再动手。'
+
+const pad2 = (n) => String(n).padStart(2, '0')
+
+function nowStamp() {
+  const d = new Date()
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} `
+    + `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+
+const csvCell = (v) => String(v ?? '').replace(/[\r\n]+/g, ' ').replace(/,/g, ' ')
+const numCell = (v, d) => (v == null || !Number.isFinite(v) ? '' : v.toFixed(d))
+
+/** 工程根标记：从数据文件往上找最近的工程文件夹 */
+const PROJECT_MARKERS = ['CMakeLists.txt', 'Makefile', 'package.json', 'platformio.ini', '.git']
+
+async function findProjectRoot(startDir) {
+  let dir = startDir
+  for (let i = 0; i < 6; i++) {
+    const entries = await readdir(dir).catch(() => [])
+    if (entries.some((e) => PROJECT_MARKERS.includes(e) || e.toLowerCase().endsWith('.ioc'))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return startDir
+}
+
+/**
+ * 追加一轮调参记录，返回最近 8 条（含表头的第 0 行不返回）。
+ */
+async function appendTuneLog(logFile, rows) {
+  let lines = []
+  try {
+    lines = (await readFile(logFile, 'utf8')).split(/\r?\n/).filter(Boolean)
+  } catch {
+    lines = []
+  }
+  if (!lines.length || !lines[0].startsWith('时间')) lines.unshift(LOG_HEADER)
+  lines.push(...rows)
+  const kept = lines.slice(0, 1).concat(lines.slice(1).slice(-200))
+  await writeFile(logFile, kept.join('\n') + '\n', 'utf8')
+  return kept.slice(1).slice(-8)
+}
 
 /**
  * 工具定义直接写成普通对象：第三方 bundle 无法从 dsh 安装目录解析
@@ -30,22 +92,63 @@ const tool = {
     + '它会扫描工程、识别每个电机的功能、检查自动调参所需的接口、给出从哪一步开始的选择菜单。'
     + '之后按用户选择用具体 stage 取该环节的调参方案（motor-speed 电机定速 / motor-position 电机定角度 / '
     + 'heading 底盘航向 / odometry 里程计 / ins 惯性制导 / position 位置闭环 / roadmap 完整路线）。'
-    + 'stage=auto 时 chassis 可省略；stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）。'
-    + '缺接口时它会列出要补什么——改工程前必须先问用户同不同意。',
+    + '铁律：只改参数、不改程序；确需改程序时先给「修改建议报告」并等用户确认。'
+    + '每轮调完 PID 必须用 stage=chart 出折线图：传 dataFile（CSV/JSON；多个文件用逗号分隔做「调前/调后」对比），'
+    + '可选 wheel 只看某个轮子、gains 记录本轮参数；它会生成 SVG 折线图、算出超调/调节时间/稳态误差/纹波，'
+    + '图与记录集中放在工程根的 pid-charts/ 目录（自动创建），并把这一轮追加到该目录的 tune-log.csv。'
+    + 'stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）；stage=auto 时 chassis 可省略。',
+  /**
+   * 参数必须是**标准 JSON Schema**（object 根）。
+   * 注册表不会帮忙编译：它把 parameters 原样送给模型 API，
+   * 传成「参数名 → 定义」的扁平对象会让每次请求都被判 400，
+   * 表现就是"连不上 API"。第一方工具用 defineTool 编译，第三方 bundle 只能自己写全。
+   */
   parameters: {
-    chassis: {
-      type: 'string',
-      description: `底盘类型，取值之一：${CHASSIS_IDS.join(' / ')}。stage=auto 时可省略（会按源码推断）`,
+    type: 'object',
+    properties: {
+      chassis: {
+        type: 'string',
+        description: `底盘类型，取值之一：${CHASSIS_IDS.join(' / ')}。stage=auto 时可省略（会按源码推断）`,
+      },
+      stage: {
+        type: 'string',
+        description: `调试阶段，取值之一：${STAGE_IDS.join(' / ')}；roadmap 是完整路线，auto 是「探测工程并给出起调菜单」，`
+          + 'protocol 是「输出串口协议规格」，chart 是「调完出折线图 + 指标」',
+      },
+      projectDir: {
+        type: 'string',
+        description: '工程根目录绝对路径。stage=auto 必填；其他 stage 填了会附带当前参数体检',
+      },
+      dataFile: {
+        type: 'string',
+        description: 'stage=chart 必填。调参记录文件：CSV/JSON；多个文件用逗号分隔（如调前.csv,调后.csv）可叠在一张图里对比',
+      },
+      wheel: {
+        type: 'string',
+        description: 'stage=chart 可选。只画某个轮子：1~6；默认 all（航向环 + 全部轮速环）',
+      },
+      gains: {
+        type: 'string',
+        description: 'stage=chart 可选。本轮参数，如 "Kp=0.30, Ki=0.03, Kd=0"；会写进图副标题和调参记录',
+      },
+      outDir: {
+        type: 'string',
+        description: 'stage=chart 可选。图表集中存放的目录，默认取工程根的 pid-charts/（不存在会自动创建）',
+      },
+      outFile: {
+        type: 'string',
+        description: 'stage=chart 可选。折线图完整路径，默认 <outDir>/<数据文件名>-pid[-M2].svg',
+      },
+      logFile: {
+        type: 'string',
+        description: 'stage=chart 可选。调参记录文件，默认 <outDir>/tune-log.csv（每轮追加一行）',
+      },
+      title: {
+        type: 'string',
+        description: 'stage=chart 可选。图标题，默认「PID 调参结果」',
+      },
     },
-    stage: {
-      type: 'string',
-      required: true,
-      description: `调试阶段，取值之一：${STAGE_IDS.join(' / ')}；roadmap 是完整路线，auto 是「探测工程并给出起调菜单」，protocol 是「输出串口协议规格」`,
-    },
-    projectDir: {
-      type: 'string',
-      description: '工程根目录绝对路径。stage=auto 必填；其他 stage 填了会附带当前参数体检',
-    },
+    required: ['stage'],
   },
   output: {
     schema: { type: 'string' },
@@ -58,6 +161,128 @@ const tool = {
     }
     exec.signal?.throwIfAborted?.()
 
+    // ---- 调参结果绘图 + 记录 ----
+    if (stage === 'chart') {
+      if (!args.dataFile) {
+        throw new Error('stage=chart 需要 dataFile（CSV 或 JSON 路径；多个文件用逗号分隔做「调前/调后」对比）')
+      }
+      const files = String(args.dataFile).split(/[,;]/).map((s) => s.trim()).filter(Boolean)
+      const wheel = args.wheel == null || String(args.wheel).trim() === '' ? 'all' : String(args.wheel).trim()
+      const gains = args.gains ? String(args.gains).trim().replace(/,/g, ' ') : ''
+
+      const runs = []
+      for (const file of files) {
+        const text = await readFile(file, 'utf8')
+        const parsed = parseTelemetry(text, extname(file).toLowerCase())
+        const groups = buildGroups(parsed.t, parsed.channels, { wheel })
+        const xsOf = (vals) => (parsed.t && parsed.t.length === vals.length ? parsed.t : vals.map((_, i) => i))
+        runs.push({
+          file,
+          name: basename(file, extname(file)),
+          t: parsed.t,
+          groups: groups.map((g) => ({ ...g, xs: xsOf(g.act) })),
+        })
+      }
+
+      const base = runs[0]
+      const xLabel = base.t ? 't (s)' : '采样序号'
+      const single = runs.length === 1
+
+      const panels = base.groups.map((g, gi) => {
+        const series = []
+        if (g.cmd) {
+          series.push({ name: '目标', color: '#94a3b8', dash: '6 4', width: 1.8, xs: g.xs, values: g.cmd })
+        }
+        runs.forEach((r, ri) => {
+          const rg = r.groups[gi] ?? r.groups.find((x) => x.id === g.id)
+          if (!rg) return
+          series.push({
+            name: single ? '实测' : r.name,
+            color: PALETTE[ri % PALETTE.length],
+            width: 2.2,
+            xs: rg.xs,
+            values: rg.act,
+          })
+        })
+        const m = analyze(g.xs, g.cmd, g.act)
+        return { title: g.title, unit: g.unit, notes: summaryNote(m, g.unit), series }
+      })
+
+      const title = args.title ? String(args.title) : 'PID 调参结果'
+      const subtitle = gains ? `参数：${gains}` : ''
+      const svg = renderChart({ panels, title, subtitle, xLabel })
+
+      // 图表集中放到工程根的 pid-charts/（每次自动建），不再散落在数据文件旁边
+      const chartDir = args.outDir
+        ? String(args.outDir)
+        : join(
+          args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(base.file)),
+          'pid-charts',
+        )
+      await mkdir(chartDir, { recursive: true })
+
+      const out = args.outFile
+        ? String(args.outFile)
+        : join(
+          chartDir,
+          `${basename(base.file, extname(base.file))}-pid${wheel && wheel !== 'all' ? `-M${wheel}` : ''}.svg`,
+        )
+      await mkdir(dirname(out), { recursive: true })
+      await writeFile(out, svg, 'utf8')
+
+      // ---- 指标 ----
+      const rows = single
+        ? base.groups.map((g) => ({ label: g.title, unit: g.unit, metrics: analyze(g.xs, g.cmd, g.act) }))
+        : runs.map((r) => {
+          const g = r.groups[0]
+          return { label: r.name, unit: g.unit, metrics: analyze(g.xs, g.cmd, g.act) }
+        })
+
+      // ---- 记录：每轮一行，便于看「调前 / 调后」的收敛过程 ----
+      const stamp = nowStamp()
+      const logFile = args.logFile
+        ? String(args.logFile)
+        : join(chartDir, 'tune-log.csv')
+      const logRows = runs.map((r) => {
+        const g = r.groups[0]
+        const m = analyze(g.xs, g.cmd, g.act)
+        return [
+          stamp,
+          csvCell(r.name),
+          csvCell(g.title),
+          csvCell(gains),
+          numCell(m.ssErr, 2),
+          numCell(m.overshootPct, 1),
+          numCell(m.settleTimeS, 2),
+          numCell(m.ripple, 1),
+          csvCell(out),
+        ].join(',')
+      })
+      const recent = await appendTuneLog(logFile, logRows).catch(() => [])
+
+      const lines = [`## ${title}`, '']
+      if (subtitle) lines.push(`> ${subtitle}`, '')
+      lines.push(`- 数据：${files.map((f) => `\`${f}\``).join('、')}`)
+      lines.push(`- 折线图：\`${out}\`（SVG，可直接打开或作为交付物展示）`)
+      lines.push(`- 调参记录：\`${logFile}\``, '')
+      if (!single) lines.push(`> 指标针对每个文件的第一张面板（${base.groups[0].title}）。`, '')
+      lines.push(renderMetricsTable(rows))
+
+      if (recent.length) {
+        lines.push('', '### 最近几次调参', '')
+        lines.push('| 时间 | 数据 | 环节 | 参数 | 稳态误差 | 超调 | 调节时间 | 纹波 |')
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
+        for (const row of recent) {
+          const c = row.split(',')
+          if (c.length < 9) continue
+          lines.push(`| ${c[0]} | ${c[1]} | ${c[2]} | ${c[3] || '—'} | ${c[4] || '—'} | ${c[5] || '—'} | ${c[6] || '—'} | ${c[7] || '—'} |`)
+        }
+      }
+
+      lines.push('', CONSTRAINT)
+      return lines.join('\n')
+    }
+
     // ---- 协议规格 ----
     if (stage === 'protocol') {
       return renderProtocol()
@@ -69,7 +294,13 @@ const tool = {
         throw new Error('stage=auto 需要 projectDir（工程根目录绝对路径），否则无法识别电机和接口')
       }
       const probe = await probeProject(String(args.projectDir))
-      return [renderProbe(probe, CHASSIS), '', renderParams(probe)].filter(Boolean).join('\n')
+      return [
+        renderProbe(probe, CHASSIS),
+        '',
+        renderParams(probe),
+        '',
+        renderPrinciples(),
+      ].filter(Boolean).join('\n')
     }
 
     // ---- 手册模式 ----
