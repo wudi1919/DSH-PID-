@@ -284,6 +284,14 @@ const tool = {
         type: 'string',
         description: 'stage=trial 可选。迭代会话名（通常填运动项，如 c1-all）：每个会话独立计数、各自最多 5 轮；默认取数据文件名',
       },
+      speeds: {
+        type: 'string',
+        description: 'stage=motion 可选。速度区间：默认 100 / 200 / 300 mm/s；可写 "80-250"（低/中/高三档）或 "80,150,250"',
+      },
+      omega: {
+        type: 'string',
+        description: 'stage=motion 可选。ω 区间：默认 16 / 48 / 96 RPM；可写 "12-72" 或 "12,36,72"',
+      },
       nperseg: {
         type: 'string',
         description: 'stage=spectrum 可选。Welch 分段点数（2 的幂，默认 64）：越大频率分辨率越高、方差越大',
@@ -832,7 +840,7 @@ const tool = {
       if (!CHASSIS_IDS.includes(chassis)) {
         throw new Error(`未知底盘类型 "${args.chassis}"，可用：${CHASSIS_IDS.join(', ')}`)
       }
-      let text = motionPlan(chassis, { inferred })
+      let text = motionPlan(chassis, { inferred, speedsText: args.speeds, omegaText: args.omega })
       if (probe) text += '\n\n' + renderParams(probe)
       return text
     }

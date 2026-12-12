@@ -353,6 +353,60 @@ export const RECIP = {
   stopFrame: 'AA 55 00 00 00 00 00 00',
 }
 
+/**
+ * 底盘调试的速度区间：每个运动项都按低 / 中 / 高三档跑。
+ * 低速看量化与增益调度，高速看前馈饱和与打滑——只按住中间一档调，
+ * 换到两端就会露馅。
+ */
+export const SPEED_TIERS = {
+  vx: [100, 200, 300],   // mm/s（Vx / Vy 同一量纲）
+  omega: [16, 48, 96],   // 车轮等效 RPM
+}
+
+const TIER_NAMES = ['低速', '中速', '高速']
+const TIER_WATCH = [
+  '量化台阶（30 ms 窗口 1 计数≈7.7 RPM）、低速增益调度、死区',
+  '常规跟踪、正反差异、换向过冲',
+  '前馈饱和、打滑、温升与电流限幅',
+]
+
+/** "80-250" / "80,150,250" → 三个点 */
+export function parseSpeedRange(text, fallback) {
+  if (text == null || String(text).trim() === '') return fallback
+  const s = String(text).trim()
+  const range = /^(-?\d+(?:\.\d+)?)\s*[-~]\s*(-?\d+(?:\.\d+)?)$/.exec(s)
+  if (range) {
+    const a = Number(range[1])
+    const b = Number(range[2])
+    return [a, (a + b) / 2, b].map((v) => Math.round(v))
+  }
+  const list = s.split(/[,;]/).map((x) => Number(x.trim())).filter((v) => Number.isFinite(v))
+  return list.length ? list.slice(0, 3) : fallback
+}
+
+/** 生成三档速度表（不足三档时用最后一档补齐） */
+export function speedTiers({ vx, omega } = {}) {
+  const vs = vx ?? SPEED_TIERS.vx
+  const ws = omega ?? SPEED_TIERS.omega
+  const at = (arr, i) => arr[Math.min(i, arr.length - 1)]
+  return TIER_NAMES.map((name, i) => ({
+    name,
+    vx: at(vs, i),
+    omega: at(ws, i),
+    watch: TIER_WATCH[i],
+  }))
+}
+
+const i16hex = (v) => {
+  const n = Math.round(Number(v) || 0) & 0xFFFF
+  return `${((n >> 8) & 0xFF).toString(16).toUpperCase().padStart(2, '0')} ${(n & 0xFF).toString(16).toUpperCase().padStart(2, '0')}`
+}
+
+/** 默认 AA 55 速度帧：Vx(mm/s) / Vy(mm/s) / ω(车轮等效 RPM) */
+export function speedFrame({ vx = 0, vy = 0, omega = 0 } = {}) {
+  return `AA 55 ${i16hex(vx)} ${i16hex(vy)} ${i16hex(omega)}`
+}
+
 /** AA 55 速度帧取反（Vx / Vy / ω 三个 int16 变号）；不是十六进制帧返回 null */
 export function negateFrame(frame) {
   const bytes = String(frame ?? '').trim().split(/\s+/)
@@ -369,28 +423,56 @@ export function negateFrame(frame) {
   return out.join(' ')
 }
 
-export function motionPlan(chassisId, { inferred = false } = {}) {
+export function motionPlan(chassisId, { inferred = false, speedsText = null, omegaText = null } = {}) {
   const ch = chassisById(chassisId);
   const m = MOTION[chassisId];
   if (!ch || !m) throw new Error(`未知底盘类型：${chassisId}`);
 
+  const tiers = speedTiers({
+    vx: parseSpeedRange(speedsText, SPEED_TIERS.vx),
+    omega: parseSpeedRange(omegaText, SPEED_TIERS.omega),
+  })
   const reverseOf = (it) => negateFrame(it.frame) ?? it.minusNote ?? '反向同幅值';
   const out = [`# ${ch.zh} — 运动功能测试（往复式）`, '', `> ${m.capability}`];
   if (inferred) out.push('', '> 底盘类型是**按源码推断**的；识别错了就显式传 `chassis`。');
 
   out.push(
     '',
+    '## 速度区间（每个运动项都按这三档跑）',
+    '',
+    table(
+      tiers.map((t) => [
+        t.name,
+        `${t.vx} mm/s`,
+        `${t.omega} RPM`,
+        speedFrame({ vx: t.vx }),
+        speedFrame({ omega: t.omega }),
+        t.watch,
+      ]),
+      ['档', 'Vx / Vy', 'ω', 'Vx 单轴帧', 'ω 单轴帧', '看什么'],
+    ),
+    '',
+    `> 默认 ${SPEED_TIERS.vx.join(' / ')} mm/s、${SPEED_TIERS.omega.join(' / ')} RPM；自定义传 \`speeds="80-250"\` 或 \`speeds="80,150,250"\`、\`omega="12,36,72"\`。`,
+    '',
+    '> 下面各项的帧以**默认中速**（200 mm/s、48 RPM）为例；你自定义档位时，把帧里的三个分量按该档换算替换（速度表的单轴帧可以直接用）。三档都过才算这一项过——只调中间一档，换到两端就会露馅。',
+    '',
+  );
+
+  const mid = tiers[1]
+  const midFrame = speedFrame({ vx: mid.vx, vy: mid.vx, omega: mid.omega })
+  out.push(
+    '',
     '## 往复节拍（所有项都这样跑）',
     '',
     '```',
-    `0.0 s  正向    ${m.combos[0] ? m.combos[0].frame : '—'}`,
-    `${(RECIP.legMs / 1000).toFixed(1)} s  反向    ${m.combos[0] ? reverseOf(m.combos[0]) : '—'}`,
+    `0.0 s  正向    ${midFrame}`,
+    `${(RECIP.legMs / 1000).toFixed(1)} s  反向    ${negateFrame(midFrame) ?? '反向同幅值'}`,
     `${((RECIP.legMs * 2) / 1000).toFixed(1)} s  正向    …`,
     `${((RECIP.legMs * 3) / 1000).toFixed(1)} s  反向    …`,
     `${((RECIP.legMs * 4) / 1000).toFixed(1)} s  停车    ${RECIP.stopFrame}`,
     '```',
     '',
-    `每腿 ${(RECIP.legMs / 1000).toFixed(1)} s、${RECIP.pairs} 个来回（约 ${((RECIP.legMs * 4) / 1000).toFixed(0)} s）。往复一次就能同时看到加速、稳态与换向冲击，比单程更容易暴露打滑和前馈不足。`,
+    `示例是中速档的三轴复合（Vx=Vy=${mid.vx} mm/s、ω=${mid.omega} RPM）。每腿 ${(RECIP.legMs / 1000).toFixed(1)} s、${RECIP.pairs} 个来回（约 ${((RECIP.legMs * 4) / 1000).toFixed(0)} s）。往复一次就能同时看到加速、稳态与换向冲击，比单程更容易暴露打滑和前馈不足。`,
     '',
   );
 
