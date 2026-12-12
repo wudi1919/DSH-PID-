@@ -247,7 +247,34 @@ check('motion 缺 chassis 又缺 projectDir 会报错', motionErr === 1)
 
 /* ------------------------------------------------------------ 频谱 stage */
 
-const { spectralFlatness, spectrumPeaks, welch } = await import('../chart.js')
+const { legVerdict, spectralFlatness, spectrumPeaks, splitLegs, summarizeLegs, welch } = await import('../chart.js')
+
+// 往复阶梯：±100 每 1 s 换向，正向偏高 5、反向偏低 5（人为造不对称）
+const ladder = []
+for (let i = 0; i < 300; i++) {
+  const t = i * DT
+  const plus = Math.floor(t / 1) % 2 === 0
+  const target = plus ? 100 : -100
+  const act = target + (plus ? 5 : 5)
+  ladder.push([0.1, 0, 0, 0, 0, target, act, 0, 0, 0, 0, 0, 0])
+}
+const ladderFile = join(DATA, 'ladder.csv')
+writeFirmwareCsv(ladderFile, ladder)
+
+const legs = splitLegs(
+  ladder.map((_, i) => i * DT),
+  ladder.map((r) => r[5]),
+  ladder.map((r) => r[6]),
+)
+check('按指令自动切腿', legs.length >= 4, `legs=${legs.length}`)
+const legSum = summarizeLegs(legs)
+check('正/反向汇总算得对', Math.abs(legSum.plus.ss - 105) < 1 && Math.abs(legSum.minus.ss - 95) < 1)
+check('不对称超阈值会报警', legVerdict(legSum).length > 0)
+
+const ladderOut = await run({ stage: 'chart', dataFile: ladderFile, projectDir: PROJ })
+check('chart 输出阶梯分段对比', ladderOut.includes('阶梯分段对比') && ladderOut.includes('方向不对称'))
+const ladderTrial = await run({ stage: 'trial', dataFile: ladderFile, projectDir: PROJ, reset: true })
+check('trial 也报方向不对称', ladderTrial.includes('方向不对称'))
 
 // 已知 2 Hz 正弦 → 峰值必须落在 2 Hz 附近
 const FS = 1 / DT

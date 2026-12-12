@@ -22,14 +22,19 @@ import {
   analyzeError,
   buildGroups,
   errorNote,
+  legSummaryLines,
+  legVerdict,
   modeOf,
   parseTelemetry,
   renderChart,
   renderErrorTable,
+  renderLegTable,
   renderMetricsTable,
   renderSpectrumSvg,
   spectralFlatness,
   spectrumPeaks,
+  splitLegs,
+  summarizeLegs,
   summaryNote,
   welch,
 } from './chart.js'
@@ -109,6 +114,14 @@ function medianDt(t) {
   return d[Math.floor(d.length / 2)]
 }
 
+/** 选一个通道来做分析：优先「指令换向最多」的那条（往复工况），否则航向、否则第一个 */
+function pickGroup(groups) {
+  const scored = groups.map((x) => ({ x, n: splitLegs(x.xs, x.cmd, x.act).length }))
+  scored.sort((a, b) => b.n - a.n)
+  if (scored[0] && scored[0].n >= 2) return scored[0].x
+  return groups.find((x) => x.id === 'heading') ?? groups[0]
+}
+
 const LOOP_NAMES = {
   heading: '底盘航向环',
   'motor-speed': '电机定速',
@@ -180,7 +193,8 @@ const tool = {
     + '图与记录集中放在工程根的 pid-charts/ 目录（自动创建），并把这一轮追加到该目录的 tune-log.csv。'
     + 'stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）；'
     + 'stage=motion 按底盘自动列出可测的运动功能（麦轮 Vx/Vy/ω、差速 Vx/ω、阿克曼 Vx+δ、舵轮三轴），'
-    + '能组合的先组合测、否则单轴测，并给每条指令与验收；chassis 省略时按 projectDir 源码推断。'
+    + '能组合的先组合测，且全部按往复式跑（正反向帧自动配对、每腿 1.5 s × 2 个来回）；chassis 省略时按 projectDir 源码推断。'
+    + 'stage=chart 对往复数据还会按指令跳变自动切腿，输出逐腿指标与正/反向不对称判定（稳态差 >5、稳定时间差 >0.05 s、过冲差 >10% 会提示查前馈方向性与机械摩擦）。'
     + 'stage=spectrum 对一段遥测做 Welch 频谱：给谱峰、谱平坦度与判读（白噪声=测量分辨率瓶颈 / 窄带峰=共振或周期扰动），并标注可用带宽。'
     + 'stage=trial 做最多 5 轮迭代：每轮判定达标与否，未达标给出下一轮参数与下发帧；连续 5 轮不过就停止并出报告。'
     + 'stage=auto 时 chassis 可省略。',
@@ -397,6 +411,28 @@ const tool = {
       }
       lines.push(sections.join('\n\n'))
 
+      // ---- 往复的逐腿对比（正 / 反）----
+      const legGroup = base.groups
+        .map((g) => ({ g, legs: splitLegs(g.xs, g.cmd, g.act) }))
+        .sort((a, b) => b.legs.length - a.legs.length)[0]
+      if (legGroup && legGroup.legs.length >= 2) {
+        const sum = summarizeLegs(legGroup.legs)
+        const bad = legVerdict(sum)
+        lines.push(
+          '',
+          '### 阶梯分段对比（正 / 反）',
+          '',
+          `> 按指令跳变自动切段，共 ${legGroup.legs.length} 腿（${legGroup.g.title}）。`,
+          '',
+          renderLegTable(legGroup.legs, legGroup.g.unit),
+          '',
+          ...legSummaryLines(sum),
+        )
+        if (bad.length) {
+          lines.push('', `> ⚠️ 方向不对称明显（${bad.join('、')}）：先查前馈方向性与机械摩擦，不要用航向环硬补。`)
+        }
+      }
+
       if (recent.length) {
         lines.push('', '### 最近几次调参', '')
         lines.push('| 时间 | 数据 | 环节 | 参数 | 主指标 | 超调 | 调节时间 | 纹波 | 模式 |')
@@ -419,7 +455,7 @@ const tool = {
       const file = String(args.dataFile).split(/[,;]/)[0].trim()
       const wheel = args.wheel == null || String(args.wheel).trim() === '' ? 'all' : String(args.wheel).trim()
       const series = await readSeries(file, wheel)
-      const g = series.groups.find((x) => x.id === 'heading') ?? series.groups[0]
+      const g = pickGroup(series.groups)
       const dt = medianDt(series.t)
       if (!dt) throw new Error('频谱需要时间列（t_s）：采样间隔不均匀时 FFT 没有意义')
       const fs = 1 / dt
@@ -510,7 +546,7 @@ const tool = {
       const file = String(args.dataFile).split(/[,;]/)[0].trim()
       const wheel = args.wheel == null || String(args.wheel).trim() === '' ? 'all' : String(args.wheel).trim()
       const series = await readSeries(file, wheel)
-      const g = series.groups.find((x) => x.id === 'heading') ?? series.groups[0]
+      const g = pickGroup(series.groups)
       const loop = String(args.loop || '').trim().toLowerCase()
         || (g.id === 'heading' ? 'heading' : g.id.startsWith('wheel') ? 'motor-speed' : 'position')
       const projectDir = args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(file))
@@ -547,6 +583,8 @@ const tool = {
       }
 
       const ev = evaluate(loop, mode, metrics)
+      const roundLegs = splitLegs(g.xs, g.cmd, g.act)
+      const legSum = roundLegs.length >= 2 ? summarizeLegs(roundLegs) : null
       const round = {
         n: ledger.rounds.length + 1,
         loop,
@@ -555,6 +593,7 @@ const tool = {
         gains,
         mode,
         metrics,
+        legs: legSum && legSum.asym ? { plus: legSum.plus, minus: legSum.minus, asym: legSum.asym } : null,
         verdict: ev.pass ? 'pass' : 'fail',
       }
       appendRound(ledger, round)
@@ -570,6 +609,18 @@ const tool = {
         renderChecks(ev.checks),
         '',
       ]
+
+      if (legSum && legSum.asym) {
+        const f1 = (v) => (v == null ? '—' : v.toFixed(1))
+        const f2 = (v) => (v == null ? '—' : v.toFixed(2))
+        lines.push(
+          `- 方向不对称（${roundLegs.length} 腿）：|稳态| 正 ${f1(legSum.plus.ss)} / 反 ${f1(legSum.minus.ss)}（Δ${f1(legSum.asym.ss)} ${g.unit}），`
+          + `到 ±5% 差 ${f2(legSum.asym.settle)} s，过冲差 ${f1(legSum.asym.peak)}%`,
+        )
+        const bad = legVerdict(legSum)
+        if (bad.length) lines.push(`- ⚠️ 不对称明显（${bad.join('、')}）：先查前馈方向性与机械摩擦。`)
+        lines.push('')
+      }
 
       if (ev.pass) {
         lines.push(

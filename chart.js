@@ -641,6 +641,165 @@ export function renderSvg({ t, series, title = 'PID 调参结果', xLabel = 't (
   })
 }
 
+/* ------------------------------------------------------------------ 分段 */
+
+/**
+ * 按指令方向把往复数据切成「腿」。
+ *
+ * 用**指令符号**切段（软启动/斜坡归到它要去的那个方向），比按平台切稳：
+ * 每个正向段是一条前向腿，反向段是一条后退腿。用于正 / 反向对比——
+ * 摩擦、前馈方向性都会让两个方向不对称。
+ */
+export function splitLegs(t, cmd, act, { minRatio = 0.2, minSamples = 6 } = {}) {
+  if (!cmd || !act || cmd.length !== act.length) return []
+  let peak = 0
+  for (const v of cmd) peak = Math.max(peak, Math.abs(v))
+  if (!(peak > 0)) return []
+  const th = peak * minRatio
+
+  const dir = cmd.map((v) => (Math.abs(v) < th ? 0 : Math.sign(v)))
+  const runs = []
+  let i = 0
+  while (i < dir.length) {
+    if (dir[i] === 0) { i++; continue }
+    const s = i
+    const d = dir[i]
+    while (i < dir.length && (dir[i] === d || dir[i] === 0)) i++
+    if (i - s >= minSamples) {
+      const level = d * medianOf(cmd.slice(s, i).map(Math.abs))
+      // 太低的段（停车/减速尾巴）不算腿
+      if (Math.abs(level) >= peak * 0.5) runs.push({ a: s, b: i, level })
+    }
+  }
+
+  return runs.map((r) => legMetrics(t, cmd, act, r.a, r.b, r.level)).filter(Boolean)
+}
+
+function medianOf(arr) {
+  const s = [...arr].sort((x, y) => x - y)
+  return s[Math.floor(s.length / 2)]
+}
+
+function legMetrics(t, cmd, act, a, b, target) {
+  // 平台段：指令达到目标幅值 90% 以上的部分；斜坡与减速段不算稳态
+  const plateauTh = Math.abs(target) * 0.9
+  let pStart = -1
+  let pEnd = -1
+  for (let i = a; i < b; i++) {
+    if (Math.abs(cmd[i]) >= plateauTh) {
+      if (pStart < 0) pStart = i
+      pEnd = i
+    }
+  }
+  if (pStart < 0 || pEnd - pStart < 3) return null
+
+  const dir = Math.sign(target)
+  const ssFrom = pStart + Math.round((pEnd - pStart) * 0.5)
+  const ss = act.slice(ssFrom, pEnd + 1).reduce((s, v) => s + v, 0) / Math.max(1, pEnd + 1 - ssFrom)
+  const ssErr = ss - target
+
+  const seg = act.slice(a, pEnd + 1)
+  const peak = dir > 0 ? Math.max(...seg) : Math.min(...seg)
+  // 正向腿：超过目标为正；反向腿也统一成「超出量」，负数表示没到目标
+  const peakPct = ((peak - target) * dir) / Math.abs(target) * 100
+
+  // 到 ±5% 的时间：从段起点算到平台内最后一次离开容差带
+  const tol = Math.abs(target) * 0.05
+  let lastOut = -1
+  for (let i = pEnd; i >= a; i--) {
+    if (Math.abs(act[i] - target) > tol) { lastOut = i; break }
+  }
+  const settle = t && t.length === act.length
+    ? t[Math.min(lastOut + 1, pEnd)] - t[a]
+    : lastOut + 1
+
+  // 只有从静止起步时，10–90% 上升时间才有意义
+  let rise = null
+  if (Math.abs(act[a]) < Math.abs(target) * 0.2) {
+    let lo = -1
+    let hi = -1
+    for (let i = a; i <= pEnd; i++) {
+      if (lo < 0 && Math.abs(act[i]) >= 0.1 * Math.abs(target)) lo = i
+      if (hi < 0 && Math.abs(act[i]) >= 0.9 * Math.abs(target)) hi = i
+    }
+    if (lo >= 0 && hi >= 0) rise = t ? t[hi] - t[lo] : hi - lo
+  }
+
+  return {
+    dir,
+    target,
+    ss,
+    ssErr,
+    peakPct,
+    settle,
+    rise,
+    fromRest: Math.abs(act[a]) < Math.abs(target) * 0.2,
+    samples: b - a,
+  }
+}
+
+/** 正 / 反向汇总与不对称度 */
+export function summarizeLegs(legs) {
+  const avg = (arr) => (arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : null)
+  const pack = (arr) => ({
+    count: arr.length,
+    ss: avg(arr.map((l) => Math.abs(l.ss))),
+    err: avg(arr.map((l) => l.ssErr)),
+    peak: avg(arr.map((l) => l.peakPct)),
+    settle: avg(arr.map((l) => l.settle)),
+    rise: avg(arr.filter((l) => l.rise != null).map((l) => l.rise)),
+  })
+  const plus = pack(legs.filter((l) => l.dir > 0))
+  const minus = pack(legs.filter((l) => l.dir < 0))
+  const asym = plus.count && minus.count
+    ? { ss: plus.ss - minus.ss, peak: plus.peak - minus.peak, settle: plus.settle - minus.settle }
+    : null
+  return { plus, minus, asym }
+}
+
+/** 逐腿表格 */
+export function renderLegTable(legs, unit = '') {
+  const f = (v, d = 2) => (v == null || !Number.isFinite(v) ? '—' : fmtNum(v, d))
+  const rows = legs.map((l, i) => [
+    `L${i + 1}`,
+    l.dir > 0 ? '正向' : '反向',
+    `${f(l.target, 1)} ${unit}`.trim(),
+    `${f(l.ss, 1)} ${unit}`.trim(),
+    `${f(l.ssErr, 2)} ${unit}`.trim(),
+    l.rise == null ? '—' : `${f(l.rise, 2)} s`,
+    `${f(l.settle, 2)} s`,
+    `${f(l.peakPct, 1)} %`,
+  ])
+  return [
+    '| 段 | 方向 | 目标 | 稳态 | 稳态误差 | 上升 (10–90%) | 到 ±5% | 过冲 |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    ...rows.map((r) => `| ${r.join(' | ')} |`),
+  ].join('\n')
+}
+
+/** 正 / 反向一句话汇总 */
+export function legSummaryLines(s) {
+  const f = (v, d = 1) => (v == null ? '—' : fmtNum(v, d))
+  const out = [
+    `- 正向 ${s.plus.count} 段：|稳态| ${f(s.plus.ss)}，到 ±5% ${f(s.plus.settle, 2)} s，过冲 ${f(s.plus.peak)}%`,
+    `- 反向 ${s.minus.count} 段：|稳态| ${f(s.minus.ss)}，到 ±5% ${f(s.minus.settle, 2)} s，过冲 ${f(s.minus.peak)}%`,
+  ]
+  if (s.asym) {
+    out.push(`- 不对称：|稳态| ${f(s.asym.ss)}，到 ±5% ${f(s.asym.settle, 2)} s，过冲 ${f(s.asym.peak)}%`)
+  }
+  return out
+}
+
+/** 不对称判定：返回提示数组，空表示正常 */
+export function legVerdict(s) {
+  if (!s.asym) return []
+  const bad = []
+  if (Math.abs(s.asym.ss) > 5) bad.push(`稳态幅值差 ${fmtNum(Math.abs(s.asym.ss), 1)}`)
+  if (Math.abs(s.asym.settle) > 0.05) bad.push(`稳定时间差 ${fmtNum(Math.abs(s.asym.settle), 2)} s`)
+  if (Math.abs(s.asym.peak) > 10) bad.push(`过冲差 ${fmtNum(Math.abs(s.asym.peak), 1)}%`)
+  return bad
+}
+
 /* ------------------------------------------------------------------ 频谱 */
 
 /** 基 2 迭代 FFT（原地） */
