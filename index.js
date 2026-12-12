@@ -549,6 +549,7 @@ const tool = {
       const ev = evaluate(loop, mode, metrics)
       const round = {
         n: ledger.rounds.length + 1,
+        loop,
         at: nowStamp(),
         dataFile: file,
         gains,

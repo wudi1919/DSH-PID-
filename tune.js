@@ -226,22 +226,23 @@ export function renderChecks(checks) {
 }
 
 /** 5 轮汇总表 */
-export function renderRounds(rounds) {
+export function renderRounds(rounds, loop = rounds?.[0]?.loop) {
   const rows = rounds.map((r) => {
     const m = r.metrics ?? {}
-    const main = r.loop === 'heading' ? m.maxAbs : r.mode === 'step' ? m.overshootPct : m.rms
-    const mainLabel = r.loop === 'heading' ? '最大偏差' : r.mode === 'step' ? '超调%' : 'RMS'
+    const kind = r.loop ?? loop
+    const main = kind === 'heading' ? m.maxAbs : r.mode === 'step' ? m.overshootPct : m.rms
+    const mainLabel = kind === 'heading' ? '最大偏差' : r.mode === 'step' ? '超调%' : 'RMS'
     return [
       String(r.n),
       r.gains || '—',
       `${fmtV(main, 2)}`,
       `${fmtV(m.ripple, 2)}`,
       r.verdict === 'pass' ? '✅ 达标' : '⚠️ 未达标',
-      '' + mainLabel,
+      mainLabel,
     ]
   })
   return [
-    '| 轮次 | 参数 | 主指标 | 纹波 | 判定 | 主指标含义 |',
+    `| 轮次 | 参数 | ${(rounds[0]?.loop ?? loop) === 'heading' ? '最大偏差' : '主指标'} | 纹波 | 判定 | 主指标口径 |`,
     '| --- | --- | --- | --- | --- | --- |',
     ...rows.map((r) => `| ${r.join(' | ')} |`),
   ].join('\n')
