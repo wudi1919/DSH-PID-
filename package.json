@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-chassis-tune",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Chassis PID tuning advisor for DeepSeek Harness: reciprocating motion tests with per-leg forward/reverse comparison, automatic chassis detection, Welch spectrum diagnosis, a 5-round tuning loop that stops and reports, per-round line charts with metrics, and a project parameter scan.",
   "type": "module",
   "license": "MIT",

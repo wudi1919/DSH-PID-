@@ -263,7 +263,11 @@ const tool = {
       },
       reset: {
         type: 'boolean',
-        description: 'stage=trial 可选。true = 清空该环的迭代记录，从第 1 轮重新开始',
+        description: 'stage=trial 可选。true = 清空该环该会话的迭代记录，从第 1 轮重新开始',
+      },
+      session: {
+        type: 'string',
+        description: 'stage=trial 可选。迭代会话名（通常填运动项，如 c1-all）：每个会话独立计数、各自最多 5 轮；默认取数据文件名',
       },
       nperseg: {
         type: 'string',
@@ -570,11 +574,13 @@ const tool = {
       }
       const projectDir = args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(file))
       const gains = args.gains ? String(args.gains).trim() : ''
+      // 每个运动项 / 每次试验一个独立会话，各自最多 5 轮，不会互相占轮次
+      const session = String(args.session || basename(file, extname(file))).trim() || 'default'
 
       const ledger = args.reset
-        ? { loop, started: new Date().toISOString(), rounds: [] }
-        : await loadLedger(projectDir, loop)
-      const saved = ledgerPath(projectDir, loop)
+        ? { loop, session, started: new Date().toISOString(), rounds: [] }
+        : await loadLedger(projectDir, loop, session)
+      const saved = ledgerPath(projectDir, loop, session)
 
       if (ledger.rounds.length >= MAX_ROUNDS) {
         return [
@@ -589,6 +595,36 @@ const tool = {
       const metrics = useError || mode !== 'step'
         ? analyzeError(g.cmd, g.act)
         : analyze(g.xs, g.cmd, g.act)
+
+      // ω 工况：航向目标在跑（固件走速率环），偏差是跟踪滞后，不是航向保持误差。
+      // 这时候调 yaw_kp 无效（甚至会更差），不该记轮次。
+      if (loop === 'heading' && g.cmd) {
+        let span = 0
+        let lo = Infinity
+        let hi = -Infinity
+        for (const v of g.cmd) {
+          if (v < lo) lo = v
+          if (v > hi) hi = v
+        }
+        span = hi - lo
+        if (span > 30) {
+          return [
+            `## ${loopName(loop)} · 本项不按航向保持判`,
+            '',
+            `- 数据：\`${file}\``,
+            `- 目标 YawT 在 ${span.toFixed(0)}° 范围内变化：这是 **ω 工况**，固件已切到速率环（RATE_KP / RATE_KI），航向 Kp 不参与闭环`,
+            `- 实测偏差：最大 ${metrics.maxAbs != null ? metrics.maxAbs.toFixed(1) : '—'}°、RMS ${metrics.rms != null ? metrics.rms.toFixed(2) : '—'}° —— 属于**速率跟踪滞后**，不是航向漂移`,
+            '',
+            '**下一步（按顺序）**',
+            '',
+            '1. 先确认速率环参数：`RATE_KP`、`RATE_KI`、速率反馈低通（`RATE_LPF_ALPHA`）',
+            '2. 再看 ω 指令本身是否过大（本轮每腿 1.5 s、ω=48 RPM 等效）',
+            '3. 想在线改速率环增益，需要 BB 帧的速率环索引（6~9 是可选扩展，本工程未实现）——这是**改程序**，先出修改建议报告',
+            '',
+            `> 未计入 5 轮迭代（当前会话 \`${session}\`）：调错环比调不对更费时间。`,
+          ].join('\n')
+        }
+      }
 
       let flatness = null
       const dt = medianDt(series.t)

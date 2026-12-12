@@ -7,7 +7,7 @@
  * stage=chart（固件遥测 / 通用 CSV / FireWater / JSON / 多轮对比 / wheel 选择 / 默认出图目录）
  * 以及 stage=auto、指南、roadmap、protocol 的回归检查。
  */
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../index.js'
@@ -334,7 +334,7 @@ check('报告指出增益不是瓶颈', last.includes('增益已不是瓶颈'))
 // 达标用例：reset 后一轮就通过
 const pass = await run({ stage: 'trial', dataFile: passFile, gains: 'Kp=0.15, Ki=0.02, Kd=0', projectDir: PROJ, reset: true })
 check('trial 达标即停止', pass.includes('达标 → 停止迭代'))
-check('迭代记录落盘', existsSync(join(PROJ, 'pid-charts', 'tune-loop-heading.json')))
+check('迭代记录落盘（按会话分文件）', readdirSync(join(PROJ, 'pid-charts')).some((f) => f.startsWith('tune-loop-heading-')))
 
 let errs = 0
 for (const bad of [{ stage: 'chart' }, { stage: 'nope' }]) {

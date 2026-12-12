@@ -180,23 +180,24 @@ export function advise({ loop, mode, metrics, gains, history = [], flatness = nu
 
 /* ------------------------------------------------------------------ 记录 */
 
-export function ledgerPath(projectDir, loop) {
-  return join(projectDir, 'pid-charts', `tune-loop-${loop}.json`)
+export function ledgerPath(projectDir, loop, session = 'default') {
+  const safe = String(session).replace(/[^\w.-]+/g, '-').slice(0, 60) || 'default'
+  return join(projectDir, 'pid-charts', `tune-loop-${loop}-${safe}.json`)
 }
 
-export async function loadLedger(projectDir, loop) {
+export async function loadLedger(projectDir, loop, session) {
   try {
-    const t = await readFile(ledgerPath(projectDir, loop), 'utf8')
+    const t = await readFile(ledgerPath(projectDir, loop, session), 'utf8')
     const j = JSON.parse(t)
     if (!Array.isArray(j.rounds)) j.rounds = []
     return j
   } catch {
-    return { loop, started: new Date().toISOString(), rounds: [] }
+    return { loop, session, started: new Date().toISOString(), rounds: [] }
   }
 }
 
 export async function saveLedger(projectDir, ledger) {
-  const p = ledgerPath(projectDir, ledger.loop)
+  const p = ledgerPath(projectDir, ledger.loop, ledger.session)
   await mkdir(dirname(p), { recursive: true })
   await writeFile(p, JSON.stringify(ledger, null, 2), 'utf8')
   return p
