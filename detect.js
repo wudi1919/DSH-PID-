@@ -218,7 +218,11 @@ export async function probeProject(dir) {
   }
 
   // ---- 底盘与角色推断 ----
-  const chassisLikely = inferChassis(all)
+  const rawChassis = inferChassis(all)
+  // inferChassis 只分到 "diff"，这里按电机数落到两轮 / 四轮
+  const chassisLikely = rawChassis === 'diff'
+    ? (motorCount >= 4 ? 'diff-4wheel' : 'diff-2wheel')
+    : rawChassis
   const hasSteer = /steer|舵|module_angle|转向/.test(all)
   const roles = motors.map((m, i) => {
     if (chassisLikely === 'swerve' && hasSteer) {

@@ -212,6 +212,34 @@ check('指南含当前参数', guide.includes('当前参数'))
 check('roadmap 正常', (await run({ stage: 'roadmap', chassis: 'mecanum' })).includes('阶段总览'))
 check('protocol 正常', (await run({ stage: 'protocol' })).length > 200)
 
+/* --------------------------------------------------- 运动功能测试（stage=motion） */
+
+const motion = {}
+for (const id of ['mecanum', 'diff-2wheel', 'diff-4wheel', 'ackermann', 'swerve']) {
+  motion[id] = await run({ stage: 'motion', chassis: id })
+  check(`motion(${id}) 有能力矩阵`, motion[id].includes('能力矩阵') && motion[id].includes('组合工况'))
+}
+check('麦轮有 X/Y/ω 三轴', ['Vx 前后', 'Vy 横移', 'ω 自转'].every((s) => motion.mecanum.includes(s)))
+check('麦轮有全向组合项', motion.mecanum.includes('Vx + Vy + ω'))
+check('差速没有横移', motion['diff-2wheel'].includes('结构上做不到') && !motion['diff-2wheel'].includes('Vy 横移 | ✅'))
+check('差速有 Vx+ω 弧线', motion['diff-2wheel'].includes('Vx + ω 弧线'))
+check('阿克曼说明不能原地转', motion.ackermann.includes('不能原地转'))
+check('阿克曼有 Vx+δ 组合', motion.ackermann.includes('Vx + δ'))
+check('舵轮有就近转向', motion.swerve.includes('就近'))
+
+// 不传 chassis：按 projectDir 源码推断（fixture 是麦轮）
+const inferred = await run({ stage: 'motion', projectDir: FIXTURE })
+check('motion 可按源码推断底盘', inferred.includes('按源码推断') && inferred.includes('Vx + Vy + ω'))
+check('auto 带出运动测试项', probe.includes('该底盘能测的运动项'))
+
+let motionErr = 0
+try {
+  await run({ stage: 'motion' })
+} catch {
+  motionErr++
+}
+check('motion 缺 chassis 又缺 projectDir 会报错', motionErr === 1)
+
 let errs = 0
 for (const bad of [{ stage: 'chart' }, { stage: 'nope' }]) {
   try {

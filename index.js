@@ -13,7 +13,7 @@
 
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join, basename, extname } from 'node:path'
-import { CHASSIS, STAGES, guide, roadmap, renderPrinciples } from './content.js'
+import { CHASSIS, STAGES, guide, motionPlan, motionSummary, renderPrinciples, roadmap } from './content.js'
 import { probeProject, renderProbe, renderParams } from './detect.js'
 import { renderProtocol } from './protocol.js'
 import {
@@ -33,7 +33,7 @@ import {
 export const inject = ['tools']
 
 const CHASSIS_IDS = CHASSIS.map((c) => c.id)
-const STAGE_IDS = [...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol', 'chart']
+const STAGE_IDS = [...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol', 'chart', 'motion']
 
 const LOG_HEADER = '时间,数据文件,环节,参数,稳态误差/平均误差,超调,调节时间,纹波,折线图,模式'
 
@@ -100,7 +100,10 @@ const tool = {
     + '每轮调完 PID 必须用 stage=chart 出折线图：传 dataFile（CSV/JSON；多个文件用逗号分隔做「调前/调后」对比），'
     + '可选 wheel 只看某个轮子、gains 记录本轮参数；它会生成 SVG 折线图、算出超调/调节时间/稳态误差/纹波，'
     + '图与记录集中放在工程根的 pid-charts/ 目录（自动创建），并把这一轮追加到该目录的 tune-log.csv。'
-    + 'stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）；stage=auto 时 chassis 可省略。',
+    + 'stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）；'
+    + 'stage=motion 按底盘自动列出可测的运动功能（麦轮 Vx/Vy/ω、差速 Vx/ω、阿克曼 Vx+δ、舵轮三轴），'
+    + '能组合的先组合测、否则单轴测，并给每条指令与验收；chassis 省略时按 projectDir 源码推断。'
+    + 'stage=auto 时 chassis 可省略。',
   /**
    * 参数必须是**标准 JSON Schema**（object 根）。
    * 注册表不会帮忙编译：它把 parameters 原样送给模型 API，
@@ -112,12 +115,12 @@ const tool = {
     properties: {
       chassis: {
         type: 'string',
-        description: `底盘类型，取值之一：${CHASSIS_IDS.join(' / ')}。stage=auto 时可省略（会按源码推断）`,
+        description: `底盘类型，取值之一：${CHASSIS_IDS.join(' / ')}。stage=auto 可省略；stage=motion 配合 projectDir 也可省略（按源码推断）`,
       },
       stage: {
         type: 'string',
         description: `调试阶段，取值之一：${STAGE_IDS.join(' / ')}；roadmap 是完整路线，auto 是「探测工程并给出起调菜单」，`
-          + 'protocol 是「输出串口协议规格」，chart 是「调完出折线图 + 指标」',
+          + 'protocol 是「输出串口协议规格」，chart 是「调完出折线图 + 指标」，motion 是「按底盘列出运动功能测试项」',
       },
       projectDir: {
         type: 'string',
@@ -328,10 +331,39 @@ const tool = {
       return [
         renderProbe(probe, CHASSIS),
         '',
+        probe.chassisLikely ? motionSummary(probe.chassisLikely) : '',
+        '',
         renderParams(probe),
         '',
         renderPrinciples(),
       ].filter(Boolean).join('\n')
+    }
+
+    // ---- 运动功能测试：按底盘自动选测试项 ----
+    if (stage === 'motion') {
+      let chassis = String(args.chassis || '').trim().toLowerCase()
+      let inferred = false
+      let probe = null
+      if (args.projectDir) {
+        try {
+          probe = await probeProject(String(args.projectDir))
+        } catch (err) {
+          if (!chassis) throw err
+        }
+        if (!chassis && probe?.chassisLikely) {
+          chassis = probe.chassisLikely
+          inferred = true
+        }
+      }
+      if (!chassis) {
+        throw new Error('stage=motion 需要 chassis，或传 projectDir 让我按源码推断底盘类型')
+      }
+      if (!CHASSIS_IDS.includes(chassis)) {
+        throw new Error(`未知底盘类型 "${args.chassis}"，可用：${CHASSIS_IDS.join(', ')}`)
+      }
+      let text = motionPlan(chassis, { inferred })
+      if (probe) text += '\n\n' + renderParams(probe)
+      return text
     }
 
     // ---- 手册模式 ----
