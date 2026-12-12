@@ -27,13 +27,33 @@ import {
   renderChart,
   renderErrorTable,
   renderMetricsTable,
+  renderSpectrumSvg,
+  spectralFlatness,
+  spectrumPeaks,
   summaryNote,
+  welch,
 } from './chart.js'
+import {
+  MAX_ROUNDS,
+  advise,
+  appendRound,
+  evaluate,
+  formatGains,
+  ledgerPath,
+  loadLedger,
+  parseGains,
+  renderChecks,
+  renderRounds,
+  renderStopReport,
+  saveLedger,
+} from './tune.js'
 
 export const inject = ['tools']
 
 const CHASSIS_IDS = CHASSIS.map((c) => c.id)
-const STAGE_IDS = [...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol', 'chart', 'motion']
+const STAGE_IDS = [
+  ...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol', 'chart', 'motion', 'spectrum', 'trial',
+]
 
 const LOG_HEADER = '时间,数据文件,环节,参数,稳态误差/平均误差,超调,调节时间,纹波,折线图,模式'
 
@@ -64,6 +84,64 @@ async function findProjectRoot(startDir) {
     dir = parent
   }
   return startDir
+}
+
+/** 读一份遥测 → { t, groups }（频谱与 trial 复用） */
+async function readSeries(file, wheel) {
+  const text = await readFile(file, 'utf8')
+  const parsed = parseTelemetry(text, extname(file).toLowerCase())
+  const groups = buildGroups(parsed.t, parsed.channels, { wheel })
+  const xsOf = (vals) => (parsed.t && parsed.t.length === vals.length ? parsed.t : vals.map((_, i) => i))
+  return {
+    file,
+    t: parsed.t,
+    skipped: parsed.skipped ?? 0,
+    groups: groups.map((g) => ({ ...g, xs: xsOf(g.act) })),
+  }
+}
+
+/** 采样间隔中位数；没有时间列返回 null */
+function medianDt(t) {
+  if (!t || t.length < 3) return null
+  const d = []
+  for (let i = 1; i < t.length; i++) d.push(t[i] - t[i - 1])
+  d.sort((a, b) => a - b)
+  return d[Math.floor(d.length / 2)]
+}
+
+const LOOP_NAMES = {
+  heading: '底盘航向环',
+  'motor-speed': '电机定速',
+  'motor-position': '电机定角度',
+  position: '位置闭环',
+  odometry: '里程计',
+  ins: '惯性制导',
+}
+const loopName = (loop) => LOOP_NAMES[loop] ?? loop
+
+function mdTable(headers, rows) {
+  return [
+    `| ${headers.join(' | ')} |`,
+    `| ${headers.map(() => '---').join(' | ')} |`,
+    ...rows.map((r) => `| ${r.join(' | ')} |`),
+  ].join('\n')
+}
+
+const hex2 = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).toUpperCase().padStart(2, '0')
+
+/** 默认协议下的增益帧：航向环 ×1000，轮速环 ×100 */
+function gainFrame(loop, gains) {
+  const kp = Number(gains.Kp)
+  const ki = Number(gains.Ki)
+  const kd = Number(gains.Kd)
+  if (![kp, ki, kd].every(Number.isFinite)) return null
+  if (loop === 'heading') {
+    return `BB 66 00 ${hex2(kp * 1000)} ${hex2(ki * 1000)} ${hex2(kd * 1000)}`
+  }
+  if (loop === 'motor-speed') {
+    return `BB 66 05 ${hex2(kp * 100)} ${hex2(ki * 100)} ${hex2(kd * 100)}`
+  }
+  return null
 }
 
 /**
@@ -103,6 +181,8 @@ const tool = {
     + 'stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）；'
     + 'stage=motion 按底盘自动列出可测的运动功能（麦轮 Vx/Vy/ω、差速 Vx/ω、阿克曼 Vx+δ、舵轮三轴），'
     + '能组合的先组合测、否则单轴测，并给每条指令与验收；chassis 省略时按 projectDir 源码推断。'
+    + 'stage=spectrum 对一段遥测做 Welch 频谱：给谱峰、谱平坦度与判读（白噪声=测量分辨率瓶颈 / 窄带峰=共振或周期扰动），并标注可用带宽。'
+    + 'stage=trial 做最多 5 轮迭代：每轮判定达标与否，未达标给出下一轮参数与下发帧；连续 5 轮不过就停止并出报告。'
     + 'stage=auto 时 chassis 可省略。',
   /**
    * 参数必须是**标准 JSON Schema**（object 根）。
@@ -153,6 +233,22 @@ const tool = {
       title: {
         type: 'string',
         description: 'stage=chart 可选。图标题，默认「PID 调参结果」',
+      },
+      loop: {
+        type: 'string',
+        description: 'stage=trial 可选。要迭代的环：heading / motor-speed / motor-position / position；省略时按数据里的面板自动判断',
+      },
+      reset: {
+        type: 'boolean',
+        description: 'stage=trial 可选。true = 清空该环的迭代记录，从第 1 轮重新开始',
+      },
+      nperseg: {
+        type: 'string',
+        description: 'stage=spectrum 可选。Welch 分段点数（2 的幂，默认 64）：越大频率分辨率越高、方差越大',
+      },
+      filterHz: {
+        type: 'string',
+        description: 'stage=spectrum 可选。已知的低通/陷波拐点(Hz)，会在谱图与峰值表里标出来对照',
       },
     },
     required: ['stage'],
@@ -314,6 +410,206 @@ const tool = {
       }
 
       lines.push('', CONSTRAINT)
+      return lines.join('\n')
+    }
+
+    // ---- 频谱诊断 ----
+    if (stage === 'spectrum') {
+      if (!args.dataFile) throw new Error('stage=spectrum 需要 dataFile（遥测 CSV/JSON）')
+      const file = String(args.dataFile).split(/[,;]/)[0].trim()
+      const wheel = args.wheel == null || String(args.wheel).trim() === '' ? 'all' : String(args.wheel).trim()
+      const series = await readSeries(file, wheel)
+      const g = series.groups.find((x) => x.id === 'heading') ?? series.groups[0]
+      const dt = medianDt(series.t)
+      if (!dt) throw new Error('频谱需要时间列（t_s）：采样间隔不均匀时 FFT 没有意义')
+      const fs = 1 / dt
+      const err = g.act.map((v, i) => (g.cmd ? v - g.cmd[i] : v))
+      const nperseg = Math.max(16, Math.min(512, Number(args.nperseg) || 64))
+      const sp = welch(err, fs, { nperseg })
+      const peaks = spectrumPeaks(sp.freq, sp.psd, { top: 3 })
+      const flatness = spectralFlatness(sp.psd)
+      const filterHz = Number(args.filterHz) || 0
+      const marks = filterHz > 0 ? [{ freq: filterHz, label: `低通 ${filterHz} Hz` }] : []
+
+      const chartDir = args.projectDir
+        ? join(String(args.projectDir), 'pid-charts')
+        : join(await findProjectRoot(dirname(file)), 'pid-charts')
+      await mkdir(chartDir, { recursive: true })
+      const out = join(
+        chartDir,
+        `${basename(file, extname(file))}-spectrum${wheel !== 'all' ? `-M${wheel}` : ''}.svg`,
+      )
+      const title = args.title ? String(args.title) : `${g.title} · 误差频谱`
+      const svg = renderSpectrumSvg({
+        freq: sp.freq,
+        psd: sp.psd,
+        peaks,
+        marks,
+        title,
+        subtitle: `fs=${fs.toFixed(1)} Hz · Welch ${sp.nperseg} 点 ${sp.segments} 段 · 分辨率 ${sp.resolution.toFixed(2)} Hz · Nyquist ${(fs / 2).toFixed(1)} Hz`,
+        unit: g.unit,
+      })
+      await writeFile(out, svg, 'utf8')
+
+      const diag = []
+      const nyq = fs / 2
+      const p0 = peaks[0]
+      const lowBin = p0 != null && p0.freq <= sp.resolution * 1.5
+      if (nyq < 20) {
+        diag.push(`- 可用带宽只有 **${nyq.toFixed(1)} Hz**：齿频/电机频率（100 RPM 时编码器脉冲约 400 Hz）看不到，会混叠；要看就得提高遥测频率（改程序，先出建议报告）。`)
+      }
+      if (lowBin) {
+        diag.push(`- 主峰落在最低频箱（${p0.freq.toFixed(2)} Hz ≈ 分辨率 ${sp.resolution.toFixed(2)} Hz）：这是**慢漂移/趋势**，不是周期性共振 → 先查积分、前馈与机械偏置，别急着降增益。`)
+      } else if (flatness > 0.5) {
+        diag.push('- 谱接近**白噪声** → 误差底由测量分辨率/噪声决定：继续加增益只会放大噪声，应先加长测速窗口或换测速估计（M/T）。')
+      } else if (p0 && flatness < 0.25) {
+        diag.push('- 存在明显**窄带峰** → 周期性扰动或机械共振：先核对频率对应什么（换向周期 / 齿频 / 结构共振），再决定陷波还是改机构。')
+      }
+      if (p0 && !lowBin) {
+        const near = filterHz > 0 && Math.abs(p0.freq - filterHz) / filterHz < 0.3
+        diag.push(near
+          ? '- 主峰紧贴低通拐点 → 这是**滤波器塑形**，不是机构共振；要改的是带宽/滤波，不是降增益。'
+          : `- 主峰 ${p0.freq.toFixed(2)} Hz（周期 ${(1 / p0.freq).toFixed(2)} s）：先对照换向周期、齿频与轴频。`)
+      }
+      diag.push(`- 分辨率 ${sp.resolution.toFixed(2)} Hz：比它更慢的变化都挤在第一个频箱里，判读时要扣除。`)
+
+      const peakRows = peaks.map((p) => [
+        p.freq.toFixed(2),
+        (p.psd / (peaks[0]?.psd || 1)).toFixed(2),
+        (1 / p.freq).toFixed(2),
+        (10 * Math.log10(p.psd)).toFixed(1),
+      ])
+
+      return [
+        `## ${title}`,
+        '',
+        `- 数据：\`${file}\``,
+        `- 通道：${g.title}（误差 = ${g.cmd ? '实测 − 目标' : '实测'}）`,
+        `- 频谱图：\`${out}\``,
+        `- 采样：fs = ${fs.toFixed(1)} Hz（dt ≈ ${(dt * 1000).toFixed(1)} ms），可用 0–${nyq.toFixed(1)} Hz，分辨率 ${sp.resolution.toFixed(2)} Hz`,
+        filterHz > 0 ? `- 已知低通拐点：${filterHz} Hz（图上虚线标出）` : null,
+        `- 谱平坦度：**${flatness.toFixed(2)}**（1 = 白噪声，0 = 窄带峰）`,
+        '',
+        '### 谱峰',
+        '',
+        peaks.length
+          ? mdTable(['频率 Hz', '相对幅值', '周期 s', 'PSD dB'], peakRows)
+          : '_未识别到明显谱峰（多半是白噪声）_',
+        '',
+        '### 判读',
+        '',
+        ...diag,
+        '',
+        '> 频谱只判断「瓶颈是哪一类」，不直接给增益；看完按结论改参数，或用 `stage=trial` 走 5 轮迭代。',
+      ].join('\n')
+    }
+
+    // ---- 迭代调参：最多 5 轮，不达标就重测，5 轮未过停止并报告 ----
+    if (stage === 'trial') {
+      if (!args.dataFile) throw new Error('stage=trial 需要 dataFile（本轮采集的 CSV/JSON）')
+      const file = String(args.dataFile).split(/[,;]/)[0].trim()
+      const wheel = args.wheel == null || String(args.wheel).trim() === '' ? 'all' : String(args.wheel).trim()
+      const series = await readSeries(file, wheel)
+      const g = series.groups.find((x) => x.id === 'heading') ?? series.groups[0]
+      const loop = String(args.loop || '').trim().toLowerCase()
+        || (g.id === 'heading' ? 'heading' : g.id.startsWith('wheel') ? 'motor-speed' : 'position')
+      const projectDir = args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(file))
+      const gains = args.gains ? String(args.gains).trim() : ''
+
+      const ledger = args.reset
+        ? { loop, started: new Date().toISOString(), rounds: [] }
+        : await loadLedger(projectDir, loop)
+      const saved = ledgerPath(projectDir, loop)
+
+      if (ledger.rounds.length >= MAX_ROUNDS) {
+        return [
+          renderStopReport({ loop, rounds: ledger.rounds }),
+          '',
+          `> 记录：\`${saved}\`；想重新开始就传 \`reset: true\`。`,
+        ].join('\n')
+      }
+
+      const mode = modeOf(g.cmd)
+      const useError = loop === 'heading' || loop === 'position' || loop === 'motor-position'
+      const metrics = useError || mode !== 'step'
+        ? analyzeError(g.cmd, g.act)
+        : analyze(g.xs, g.cmd, g.act)
+
+      let flatness = null
+      const dt = medianDt(series.t)
+      if (dt) {
+        try {
+          const err = g.act.map((v, i) => (g.cmd ? v - g.cmd[i] : v))
+          flatness = spectralFlatness(welch(err, 1 / dt, { nperseg: 64 }).psd)
+        } catch {
+          flatness = null
+        }
+      }
+
+      const ev = evaluate(loop, mode, metrics)
+      const round = {
+        n: ledger.rounds.length + 1,
+        at: nowStamp(),
+        dataFile: file,
+        gains,
+        mode,
+        metrics,
+        verdict: ev.pass ? 'pass' : 'fail',
+      }
+      appendRound(ledger, round)
+      await saveLedger(projectDir, ledger)
+
+      const lines = [
+        `## ${loopName(loop)} · 第 ${round.n}/${MAX_ROUNDS} 轮`,
+        '',
+        `- 参数：${gains || '（未提供）'}`,
+        `- 数据：\`${file}\``,
+        `- 模式：${{ step: '阶跃', hold: '保持', track: '跟踪' }[mode] ?? mode}`,
+        '',
+        renderChecks(ev.checks),
+        '',
+      ]
+
+      if (ev.pass) {
+        lines.push(
+          '**结论：✅ 达标 → 停止迭代**',
+          '',
+          renderRounds(ledger.rounds),
+          '',
+          `> 记录：\`${saved}\``,
+        )
+        return lines.join('\n')
+      }
+
+      if (round.n >= MAX_ROUNDS) {
+        lines.push(renderStopReport({
+          loop,
+          rounds: ledger.rounds,
+          spectrumHint: flatness == null
+            ? null
+            : `谱平坦度 ${flatness.toFixed(2)}${flatness > 0.5 ? '（接近白噪声 → 测量分辨率瓶颈）' : ''}`,
+        }))
+        lines.push('', `> 记录：\`${saved}\``)
+        return lines.join('\n')
+      }
+
+      const adv = advise({ loop, mode, metrics, gains, history: ledger.rounds.slice(0, -1), flatness })
+      const next = adv.next ? { ...parseGains(gains), [adv.next.key]: adv.next.to } : null
+      lines.push(`**结论：⚠️ 未达标（第 ${round.n}/${MAX_ROUNDS} 轮）**`, '')
+      if (adv.reason) lines.push(`- 判据：${adv.reason}`)
+      if (next) {
+        lines.push(`- 下一轮参数：\`${formatGains(next)}\``)
+        const frame = gainFrame(loop, next)
+        if (frame) lines.push(`- 下发帧（默认协议）：\`${frame}\``)
+      } else if (adv.escalate) {
+        lines.push('- 该环继续调增益收益很低：先解决上面判据里的瓶颈。')
+      }
+      lines.push(
+        '',
+        `改完参数后重新采集同一动作，再调用 \`chassis_tune(stage="trial", dataFile=<新CSV>, gains="<新参数>", loop="${loop}")\`，会自动记为第 ${round.n + 1} 轮。`,
+        '',
+        CONSTRAINT,
+      )
       return lines.join('\n')
     }
 

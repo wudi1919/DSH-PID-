@@ -640,3 +640,164 @@ export function renderSvg({ t, series, title = 'PID 调参结果', xLabel = 't (
     panels: [{ title: yLabel, unit: yLabel, series: list.map((s) => ({ ...s, xs })) }],
   })
 }
+
+/* ------------------------------------------------------------------ 频谱 */
+
+/** 基 2 迭代 FFT（原地） */
+function fft(re, im) {
+  const n = re.length
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1
+    for (; j & bit; bit >>= 1) j ^= bit
+    j ^= bit
+    if (i < j) {
+      const tr = re[i]; re[i] = re[j]; re[j] = tr
+      const ti = im[i]; im[i] = im[j]; im[j] = ti
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (-2 * Math.PI) / len
+    for (let i = 0; i < n; i += len) {
+      for (let k = 0; k < len / 2; k++) {
+        const a = ang * k
+        const wr = Math.cos(a)
+        const wi = Math.sin(a)
+        const ur = re[i + k]
+        const ui = im[i + k]
+        const vr = re[i + k + len / 2] * wr - im[i + k + len / 2] * wi
+        const vi = re[i + k + len / 2] * wi + im[i + k + len / 2] * wr
+        re[i + k] = ur + vr
+        im[i + k] = ui + vi
+        re[i + k + len / 2] = ur - vr
+        im[i + k + len / 2] = ui - vi
+      }
+    }
+  }
+}
+
+/**
+ * Welch 功率谱：分段（Hann 窗、50% 重叠）+ 平均周期图。
+ * 比直接 FFT 稳，适合看噪声与共振。
+ * @param {number[]} x 采样序列
+ * @param {number} fs 采样率 Hz
+ * @param {{nperseg?: number}} options nperseg 取 2 的幂（64 / 128）
+ */
+export function welch(x, fs, { nperseg = 64 } = {}) {
+  const n = x.length
+  if (n < 16) throw new Error('数据太短：至少 16 点才能做频谱')
+  let seg = 1
+  while (seg * 2 <= nperseg) seg *= 2
+  seg = Math.min(seg, 1 << Math.floor(Math.log2(n)))
+  if (seg < 8) throw new Error('数据太短：分段至少 8 点')
+  const step = Math.max(1, Math.floor(seg / 2))
+  const win = new Array(seg).fill(0).map((_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (seg - 1)))
+  const winPower = win.reduce((s, w) => s + w * w, 0)
+  const bins = Math.floor(seg / 2) + 1
+  const acc = new Array(bins).fill(0)
+  let count = 0
+
+  for (let start = 0; start + seg <= n; start += step) {
+    let mean = 0
+    for (let i = 0; i < seg; i++) mean += x[start + i]
+    mean /= seg
+    const re = new Array(seg).fill(0)
+    const im = new Array(seg).fill(0)
+    for (let i = 0; i < seg; i++) re[i] = (x[start + i] - mean) * win[i]
+    fft(re, im)
+    for (let k = 0; k < bins; k++) {
+      let p = (re[k] * re[k] + im[k] * im[k]) / (fs * winPower)
+      if (k !== 0 && k !== seg / 2) p *= 2
+      acc[k] += p
+    }
+    count++
+  }
+
+  const freq = new Array(bins).fill(0).map((_, k) => (k * fs) / seg)
+  return { freq, psd: acc.map((p) => p / count), resolution: fs / seg, segments: count, nperseg: seg }
+}
+
+/** 谱峰：按幅值取前 top 个（局部极大） */
+export function spectrumPeaks(freq, psd, { top = 3 } = {}) {
+  const peaks = []
+  for (let k = 1; k < psd.length - 1; k++) {
+    if (psd[k] > psd[k - 1] && psd[k] >= psd[k + 1] && freq[k] > 0) {
+      peaks.push({ freq: freq[k], psd: psd[k] })
+    }
+  }
+  peaks.sort((a, b) => b.psd - a.psd)
+  return peaks.slice(0, top)
+}
+
+/** 谱平坦度：几何均值 / 算术均值，接近 1 = 白噪声（量化/随机），接近 0 = 有窄带峰 */
+export function spectralFlatness(psd) {
+  const v = psd.filter((p) => p > 0)
+  if (v.length < 4) return 1
+  const arith = v.reduce((s, p) => s + p, 0) / v.length
+  const geo = Math.exp(v.reduce((s, p) => s + Math.log(p), 0) / v.length)
+  return arith > 0 ? Math.min(1, geo / arith) : 1
+}
+
+/** 频谱图：x = 频率(Hz)，y = 功率谱密度(dB) */
+export function renderSpectrumSvg({ freq, psd, peaks = [], marks = [], title = '误差频谱', subtitle = '', unit = '' }) {
+  const W = 1000
+  const H = 520
+  const L = 88
+  const R = 210
+  const T = subtitle ? 110 : 88
+  const B = 66
+  const PW = W - L - R
+  const PH = H - T - B
+
+  const fMax = freq[freq.length - 1]
+  const db = psd.map((p) => (p > 0 ? 10 * Math.log10(p) : -120))
+  const lo = Math.min(...db) - 3
+  const hi = Math.max(...db) + 3
+  const X = (f) => L + (f / fMax) * PW
+  const Y = (v) => T + PH - ((v - lo) / (hi - lo || 1)) * PH
+
+  const out = [
+    `<rect width="${W}" height="${H}" fill="#ffffff"/>`,
+    `<text x="${L}" y="40" font-size="20" font-weight="600" fill="#0f172a">${esc(title)}</text>`,
+  ]
+  if (subtitle) out.push(`<text x="${L}" y="66" font-size="13" fill="#475569">${esc(subtitle)}</text>`)
+
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + ((hi - lo) * i) / 4
+    const y = Y(v)
+    out.push(`<line x1="${L}" y1="${y.toFixed(1)}" x2="${L + PW}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`)
+    out.push(`<text x="${L - 12}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="#64748b">${v.toFixed(0)}</text>`)
+  }
+  for (let i = 0; i <= 6; i++) {
+    const f = (fMax * i) / 6
+    const x = X(f)
+    out.push(`<line x1="${x.toFixed(1)}" y1="${T}" x2="${x.toFixed(1)}" y2="${T + PH}" stroke="#f1f5f9" stroke-width="1"/>`)
+    out.push(`<text x="${x.toFixed(1)}" y="${T + PH + 22}" text-anchor="middle" font-size="12" fill="#64748b">${f.toFixed(fMax >= 20 ? 0 : 1)}</text>`)
+  }
+
+  for (const m of marks) {
+    if (m.freq > fMax) continue
+    const x = X(m.freq)
+    out.push(`<line x1="${x.toFixed(1)}" y1="${T}" x2="${x.toFixed(1)}" y2="${T + PH}" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5 4"/>`)
+    out.push(`<text x="${(x + 6).toFixed(1)}" y="${T + 16}" font-size="11" fill="#b45309">${esc(m.label)}</text>`)
+  }
+
+  const path = db.map((v, i) => `${i ? 'L' : 'M'}${X(freq[i]).toFixed(1)},${Y(v).toFixed(1)}`).join(' ')
+  out.push(`<path d="${path}" fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round"/>`)
+
+  for (const p of peaks) {
+    const x = X(p.freq)
+    const y = Y(10 * Math.log10(p.psd))
+    out.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="#dc2626"/>`)
+    out.push(`<text x="${(x + 7).toFixed(1)}" y="${(y - 7).toFixed(1)}" font-size="11" fill="#b91c1c">${p.freq.toFixed(2)} Hz</text>`)
+  }
+
+  out.push(`<line x1="${L}" y1="${T + PH}" x2="${L + PW}" y2="${T + PH}" stroke="#94a3b8" stroke-width="1.2"/>`)
+  out.push(`<line x1="${L}" y1="${T}" x2="${L}" y2="${T + PH}" stroke="#94a3b8" stroke-width="1.2"/>`)
+  out.push(`<text x="24" y="${(T + PH / 2).toFixed(1)}" text-anchor="middle" font-size="12" fill="#64748b"`
+    + ` transform="rotate(-90 24 ${(T + PH / 2).toFixed(1)})">PSD (dB${unit ? `, ${unit}` : ''})</text>`)
+  out.push(`<text x="${L + PW / 2}" y="${H - 16}" text-anchor="middle" font-size="13" fill="#64748b">f (Hz)</text>`)
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Segoe UI, Microsoft YaHei, Helvetica, Arial, sans-serif">
+  ${out.join('\n  ')}
+</svg>`
+}

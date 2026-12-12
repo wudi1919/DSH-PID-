@@ -1,10 +1,10 @@
 {
   "name": "dsh-plugin-chassis-tune",
-  "version": "1.2.0",
-  "description": "Chassis PID tuning advisor for DeepSeek Harness: per-chassis motion test matrix (Vx/Vy/omega/steer) with automatic chassis detection, step-by-step tuning for mecanum, differential, Ackermann and swerve drives, a project parameter scan, and a line chart + metrics for every tuning round.",
+  "version": "1.3.0",
+  "description": "Chassis PID tuning advisor for DeepSeek Harness: per-chassis motion test matrix with automatic chassis detection, Welch spectrum diagnosis, a 5-round tuning loop that stops and reports, per-round line charts with metrics, and a project parameter scan.",
   "type": "module",
   "license": "MIT",
-  "keywords": ["dsh", "dsh-plugin", "robotics", "pid", "chassis", "mecanum", "swerve", "chart", "telemetry", "motion"],
+  "keywords": ["dsh", "dsh-plugin", "robotics", "pid", "chassis", "mecanum", "swerve", "chart", "telemetry", "motion", "spectrum"],
   "scripts": {
     "test": "node test/chart-demo.mjs"
   },
@@ -19,6 +19,7 @@
     "detect.js",
     "protocol.js",
     "chart.js",
+    "tune.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

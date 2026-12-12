@@ -103,6 +103,7 @@ check('required 只引用已声明参数', (tool.parameters?.required ?? []).eve
 check('每个参数都有 type', Object.values(tool.parameters?.properties ?? {}).every((p) => typeof p?.type === 'string'))
 check('output.schema 是 JSON Schema', tool.output?.schema?.type === 'string')
 check('name 不是保留名', tool.name !== 'run_code')
+check('新增参数已声明', ['loop', 'reset', 'nperseg', 'filterHz'].every((k) => k in tool.parameters.properties))
 
 /* ---------------------------------------------------------------- 用例 */
 
@@ -239,6 +240,70 @@ try {
   motionErr++
 }
 check('motion 缺 chassis 又缺 projectDir 会报错', motionErr === 1)
+
+/* ------------------------------------------------------------ 频谱 stage */
+
+const { spectralFlatness, spectrumPeaks, welch } = await import('../chart.js')
+
+// 已知 2 Hz 正弦 → 峰值必须落在 2 Hz 附近
+const FS = 1 / DT
+const sine = Array.from({ length: 512 }, (_, i) => Math.sin((2 * Math.PI * 2 * i) / FS))
+const sp = welch(sine, FS, { nperseg: 128 })
+const sinePeaks = spectrumPeaks(sp.freq, sp.psd, { top: 1 })
+check('Welch 峰值落在 2 Hz', Math.abs(sinePeaks[0].freq - 2) < 0.6, `peak=${sinePeaks[0].freq.toFixed(2)}Hz`)
+const white = Array.from({ length: 512 }, () => (Math.random() - 0.5) * 2)
+const whiteSp = welch(white, FS, { nperseg: 128 })
+check('白噪声谱平坦度 > 正弦', spectralFlatness(whiteSp.psd) > spectralFlatness(sp.psd) + 0.3)
+
+function writeHeadingCsv(path, amp, noise = 0.2) {
+  const rows = []
+  for (let i = 0; i < 300; i++) {
+    const t = i * DT
+    const e = amp * Math.sin(2 * Math.PI * 1.5 * t) + (Math.random() - 0.5) * 2 * noise
+    const row = [0.1, 0.1 + e, 0, 0, 0]
+    for (let w = 1; w <= 4; w++) row.push(0, 0)
+    rows.push(row)
+  }
+  writeFirmwareCsv(path, rows)
+}
+
+const specFile = join(DATA, 'spectrum-fail.csv')
+writeHeadingCsv(specFile, 8)
+const specOut = await run({ stage: 'spectrum', dataFile: specFile, projectDir: PROJ, filterHz: '1.2' })
+check('spectrum 输出谱峰与判读', specOut.includes('### 谱峰') && specOut.includes('谱平坦度') && specOut.includes('判读'))
+check('spectrum 生成 SVG', existsSync(join(PROJ, 'pid-charts', 'spectrum-fail-spectrum.svg')))
+check('spectrum 标出低通拐点', specOut.includes('已知低通拐点：1.2 Hz'))
+
+/* ------------------------------------------------------ 5 轮迭代 stage */
+
+// 第 1 轮：偏差 8° 不达标 → 给出下一轮参数与帧
+const failFile = specFile
+const t1 = await run({ stage: 'trial', dataFile: failFile, gains: 'Kp=0.10, Ki=0.02, Kd=0', projectDir: PROJ, reset: true })
+check('trial 第 1 轮判为未达标', t1.includes('第 1/5 轮') && t1.includes('未达标'))
+check('trial 给出下一轮参数', t1.includes('下一轮参数') && t1.includes('Kp='))
+check('trial 给出下发帧', t1.includes('BB 66 00'))
+
+// 写 5 轮记录，第 6 次调用应直接停并报告
+const passFile = join(DATA, 'heading-pass.csv')
+writeHeadingCsv(passFile, 1.0, 0.1)
+
+let last = ''
+for (let i = 2; i <= 5; i++) {
+  last = await run({
+    stage: 'trial',
+    dataFile: failFile,
+    gains: `Kp=0.${10 + i * 2}, Ki=0.02, Kd=0`,
+    projectDir: PROJ,
+  })
+}
+check('第 5 轮停止并出报告', /连续 5 轮仍未达标/.test(last) || last.includes('停止测试'))
+check('报告含 5 轮趋势表', last.includes('| 轮次 |') && last.includes('修改建议报告'))
+check('报告指出增益不是瓶颈', last.includes('增益已不是瓶颈'))
+
+// 达标用例：reset 后一轮就通过
+const pass = await run({ stage: 'trial', dataFile: passFile, gains: 'Kp=0.15, Ki=0.02, Kd=0', projectDir: PROJ, reset: true })
+check('trial 达标即停止', pass.includes('达标 → 停止迭代'))
+check('迭代记录落盘', existsSync(join(PROJ, 'pid-charts', 'tune-loop-heading.json')))
 
 let errs = 0
 for (const bad of [{ stage: 'chart' }, { stage: 'nope' }]) {
