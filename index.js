@@ -114,12 +114,21 @@ function medianDt(t) {
   return d[Math.floor(d.length / 2)]
 }
 
-/** 选一个通道来做分析：优先「指令换向最多」的那条（往复工况），否则航向、否则第一个 */
+/**
+ * 选一个通道来做分析：优先「真的被驱动」的那条（指令幅值大），再看换向次数。
+ * 斜走/组合工况里会有目标≈0 的轮子（两轴相消），不能因为它的噪声换向最多就选它。
+ */
 function pickGroup(groups) {
-  const scored = groups.map((x) => ({ x, n: splitLegs(x.xs, x.cmd, x.act).length }))
-  scored.sort((a, b) => b.n - a.n)
-  if (scored[0] && scored[0].n >= 2) return scored[0].x
-  return groups.find((x) => x.id === 'heading') ?? groups[0]
+  const scored = groups.map((x) => {
+    let span = 0
+    if (x.cmd) for (const v of x.cmd) span = Math.max(span, Math.abs(v))
+    return { x, legs: splitLegs(x.xs, x.cmd, x.act).length, span }
+  })
+  const active = scored.filter((s) => s.span > 0)
+  active.sort((a, b) => (b.span - a.span) || (b.legs - a.legs))
+  return (active.find((s) => s.legs >= 2) ?? active[0])?.x
+    ?? groups.find((x) => x.id === 'heading')
+    ?? groups[0]
 }
 
 const LOOP_NAMES = {
@@ -546,9 +555,19 @@ const tool = {
       const file = String(args.dataFile).split(/[,;]/)[0].trim()
       const wheel = args.wheel == null || String(args.wheel).trim() === '' ? 'all' : String(args.wheel).trim()
       const series = await readSeries(file, wheel)
-      const g = pickGroup(series.groups)
-      const loop = String(args.loop || '').trim().toLowerCase()
+      const wantedLoop = String(args.loop || '').trim().toLowerCase()
+      // 指定了环节就必须用它对应的通道：heading 拿航向组，motor-speed 拿轮速组
+      const groupFor = (lp) => {
+        if (lp === 'heading') return series.groups.find((x) => x.id === 'heading')
+        if (lp === 'motor-speed') return series.groups.find((x) => x.id.startsWith('wheel'))
+        return null
+      }
+      const g = (wantedLoop && groupFor(wantedLoop)) || pickGroup(series.groups)
+      const loop = wantedLoop
         || (g.id === 'heading' ? 'heading' : g.id.startsWith('wheel') ? 'motor-speed' : 'position')
+      if (wantedLoop === 'heading' && g.id !== 'heading') {
+        throw new Error('这份数据里没有航向通道（YawT / YawNow），换一份带航向的遥测或改用 loop=motor-speed')
+      }
       const projectDir = args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(file))
       const gains = args.gains ? String(args.gains).trim() : ''
 
