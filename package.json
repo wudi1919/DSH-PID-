@@ -1,0 +1,30 @@
+{
+  "name": "dsh-plugin-chassis-tune",
+  "version": "1.0.0",
+  "description": "Chassis PID tuning advisor for DeepSeek Harness: step-by-step tuning for mecanum, differential, Ackermann and swerve drives, with a project parameter scan.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["dsh", "dsh-plugin", "robotics", "pid", "chassis", "mecanum", "swerve"],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "content.js",
+    "detect.js",
+    "protocol.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
