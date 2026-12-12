@@ -139,6 +139,29 @@ chassis_tune(stage: "trial", dataFile: "本轮.csv", gains: "Kp=0.15, Ki=0.02, K
 - 第 5 轮仍未达标：停止，输出 5 轮趋势表 + 频谱线索 + **修改建议报告**（说明增益已不是瓶颈、下一步该改测量/前馈）
 - 记录写在 `pid-charts/tune-loop-<环节>.json`，`reset: true` 可重开
 
+## 没有串口调试接口怎么办（stage=channel）
+
+工程没留串口调试口时，插件给三条路，并按工程实际情况判断哪条能用：
+
+| 通道 | 前提 | 每轮成本 | 说明 |
+| --- | --- | --- | --- |
+| **A 在线调参（串口）** | 遥测 + 在线改增益 | 秒级 | AA/BB 帧直接改参数、回读遥测 |
+| **B 改常量 + 重新烧录** | 参数是编译期常量 + 有构建/烧录链 | 1–3 分钟/轮 | 改 `#define` → 重编译 → 烧录 → 采集 |
+| **C 改代码加接口** | 缺遥测/改增益/清零等接口 | 一次性 + 之后秒级 | 先出「修改建议报告」，同意后再改（只增不改） |
+
+```
+chassis_tune(stage: "channel", projectDir: "D:/你的工程")
+```
+
+它会自动识别工程里的 `CMakeLists.txt` / `CMakePresets.json` / `Makefile`、`tools/*.cfg`（OpenOCD/J-Link）、`build/<preset>/*.hex`，把 B 的具体命令按你的工程填好：
+
+```
+2) cmake --build build/Debug
+3) openocd -f tools/atk_wldbg.cfg -c "program build/Debug/navigation.hex verify reset exit"
+```
+
+缺接口时结论直接写「只能走 B 或 C」：想快就 B（每轮烧一次），想长期好用就 C（加一次接口，之后都走 A）。
+
 ## 缺接口怎么办
 
 自动调参依赖六类接口：

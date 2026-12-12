@@ -13,8 +13,17 @@
 
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join, basename, extname } from 'node:path'
-import { CHASSIS, STAGES, guide, motionPlan, motionSummary, renderPrinciples, roadmap } from './content.js'
-import { probeProject, renderProbe, renderParams } from './detect.js'
+import {
+  CHASSIS,
+  STAGES,
+  guide,
+  motionPlan,
+  motionSummary,
+  renderPrinciples,
+  renderTelemetryTraps,
+  roadmap,
+} from './content.js'
+import { probeProject, renderChannels, renderProbe, renderParams } from './detect.js'
 import { renderProtocol } from './protocol.js'
 import {
   PALETTE,
@@ -22,6 +31,7 @@ import {
   analyzeError,
   buildGroups,
   errorNote,
+  inspectQuality,
   legSummaryLines,
   legVerdict,
   modeOf,
@@ -57,7 +67,8 @@ export const inject = ['tools']
 
 const CHASSIS_IDS = CHASSIS.map((c) => c.id)
 const STAGE_IDS = [
-  ...STAGES.map((s) => s.id), 'roadmap', 'auto', 'protocol', 'chart', 'motion', 'spectrum', 'trial',
+  ...STAGES.map((s) => s.id),
+  'roadmap', 'auto', 'protocol', 'chart', 'motion', 'spectrum', 'trial', 'channel',
 ]
 
 const LOG_HEADER = '时间,数据文件,环节,参数,稳态误差/平均误差,超调,调节时间,纹波,折线图,模式'
@@ -194,12 +205,16 @@ const tool = {
     '底盘闭环调试入口与 PID 调参顾问。'
     + '用户说「启动闭环自动调试」「开始调底盘」「调一下 PID」时，先用 stage=auto 并传 projectDir：'
     + '它会扫描工程、识别每个电机的功能、检查自动调参所需的接口、给出从哪一步开始的选择菜单。'
-    + '之后按用户选择用具体 stage 取该环节的调参方案（motor-speed 电机定速 / motor-position 电机定角度 / '
-    + 'heading 底盘航向 / odometry 里程计 / ins 惯性制导 / position 位置闭环 / roadmap 完整路线）。'
+    + '之后按用户选择用具体 stage 取该环节的调参方案（calibrate 几何与量纲标定 / motor-speed 电机定速 / '
+    + 'motor-position 电机定角度 / heading 底盘航向 / odometry 里程计 / ins 惯性制导 / position 位置闭环 / roadmap 完整路线）。'
+    + 'stage=calibrate 是第 0 步：先确认「指令多少 = 实际多少」——编码器一圈计数、轮半径 R、K=(L+W)/2 的开环标定，'
+    + '以及撤掉 RATE_CMD_SCALE 这类补偿系数；K 错一半会让 ω 指令只兑现一半、航向环等效增益也只有一半。'
     + '铁律：只改参数、不改程序；确需改程序时先给「修改建议报告」并等用户确认。'
     + '每轮调完 PID 必须用 stage=chart 出折线图：传 dataFile（CSV/JSON；多个文件用逗号分隔做「调前/调后」对比），'
     + '可选 wheel 只看某个轮子、gains 记录本轮参数；它会生成 SVG 折线图、算出超调/调节时间/稳态误差/纹波，'
     + '图与记录集中放在工程根的 pid-charts/ 目录（自动创建），并把这一轮追加到该目录的 tune-log.csv。'
+    + '出图前先做「数据体检」：目标列≡实际列（速率环把目标写成实际值）、调试通道恒定为遗留值、帧率与标称节拍不符，'
+    + '这些都会点名警告——避免拿「假达标」的数据当验收证据。'
     + 'stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）；'
     + 'stage=motion 按底盘自动列出可测的运动功能（麦轮 Vx/Vy/ω、差速 Vx/ω、阿克曼 Vx+δ、舵轮三轴），'
     + '能组合的先组合测，且全部按往复式跑（正反向帧自动配对、每腿 1.5 s × 2 个来回）；chassis 省略时按 projectDir 源码推断。'
@@ -311,6 +326,7 @@ const tool = {
           name: basename(file, extname(file)),
           t: parsed.t,
           skipped: parsed.skipped ?? 0,
+          quality: inspectQuality(parsed),
           groups: groups.map((g) => ({ ...g, xs: xsOf(g.act) })),
         })
       }
@@ -407,6 +423,16 @@ const tool = {
 
       const lines = [`## ${title}`, '']
       if (subtitle) lines.push(`> ${subtitle}`, '')
+
+      const allIssues = runs.flatMap((r) => r.quality.issues.map((it) => ({ ...it, file: r.name })))
+      const fakePass = runs.some((r) => r.quality.fakePass)
+      if (fakePass) {
+        lines.push(
+          '> ⛔ **这份数据不能用于验收**：目标列与实际列几乎完全相同，误差恒为 0（闭环保把目标写成了实际值）。',
+          '> 下面的指标全部不可信，请按末尾「数据体检」的提示换一种激发方式重新采。',
+          '',
+        )
+      }
       lines.push(`- 数据：${files.map((f) => `\`${f}\``).join('、')}`)
       lines.push(`- 折线图：\`${out}\`（SVG，可直接打开或作为交付物展示）`)
       lines.push(`- 调参记录：\`${logFile}\``, '')
@@ -415,6 +441,24 @@ const tool = {
       if (!single) lines.push(`> 指标针对每个文件的第一张面板（${base.groups[0].title}）。`, '')
 
       const sections = []
+      // ---- 数据体检：先证明「这份数据是可信的」，再看指标 ----
+      {
+        const q = ['### 数据体检', '']
+        q.push(mdTable(['数据', '采样点', '实测帧率', '判定'], runs.map((r) => [
+          r.name,
+          r.quality.samples,
+          r.quality.rateHz == null ? '无时间列' : `${r.quality.rateHz.toFixed(1)} Hz / ${r.quality.dtMs.toFixed(1)} ms`,
+          r.quality.fakePass ? '⛔ 目标≡实际' : '✅',
+        ])))
+        if (allIssues.length) {
+          q.push('')
+          for (const it of allIssues) {
+            const icon = { error: '⛔', warn: '⚠️', info: 'ℹ️' }[it.level] ?? '•'
+            q.push(`- ${icon} [${it.file}] ${it.text}`)
+          }
+        }
+        sections.unshift(q.join('\n'))
+      }
       if (byMode.step.length) sections.push(['### 阶跃指标', '', renderMetricsTable(byMode.step)].join('\n'))
       if (byMode.hold.length) {
         sections.push(['### 保持指标（指令恒定：看偏差与漂移）', '', renderErrorTable(byMode.hold)].join('\n'))
@@ -731,6 +775,7 @@ const tool = {
         throw new Error('stage=auto 需要 projectDir（工程根目录绝对路径），否则无法识别电机和接口')
       }
       const probe = await probeProject(String(args.projectDir))
+      const missing = probe.interfaces.filter((i) => !i.ok)
       return [
         renderProbe(probe, CHASSIS),
         '',
@@ -738,8 +783,31 @@ const tool = {
         '',
         renderParams(probe),
         '',
+        '## 第 0 步：几何与量纲（最容易被跳过，但错了上层怎么调都不对）',
+        '',
+        '- `K=(L+W)/2` 偏一半 → ω 指令只兑现一半，航向环的等效增益也只有设计值的一半：表现是「Kp 怎么加都拉不回来」。',
+        '- 补偿系数（`RATE_CMD_SCALE` 之类）是在给错的几何打补丁，标定完必须撤掉，否则双重补偿。',
+        '- 控制节拍不是标称值（阻塞式 printf 会把 10 ms 拉成 11~12 ms）时，所有按固定 dt 积分的量都按同一比例失真。',
+        '',
+        '先跑 `chassis_tune(stage="calibrate", chassis="…")` 拿标定步骤与验收线，再进 ① 电机定速。',
+        '',
+        renderTelemetryTraps(),
+        '',
+        missing.length
+          ? renderChannels(probe)
+          : '> 接口齐备：默认走「在线调参（串口）」。没有串口调试口时还可以选「改常量烧录」或「改代码加接口」——`chassis_tune(stage="channel")` 看三条路的代价。',
+        '',
         renderPrinciples(),
       ].filter(Boolean).join('\n')
+    }
+
+    // ---- 调试通道：没有串口调试接口时，选「改常量烧录」还是「改代码加接口」----
+    if (stage === 'channel') {
+      if (!args.projectDir) {
+        throw new Error('stage=channel 需要 projectDir：要判断工程有没有串口 / 构建 / 烧录链')
+      }
+      const probe = await probeProject(String(args.projectDir))
+      return [renderChannels(probe), '', renderParams(probe)].filter(Boolean).join('\n')
     }
 
     // ---- 运动功能测试：按底盘自动选测试项 ----

@@ -266,6 +266,132 @@ export function buildGroups(t, channels, { wheel = 'all' } = {}) {
   return groups
 }
 
+/* -------------------------------------------------------------- 数据体检 */
+
+/** 通道取值的跨度；空数组返回 0 */
+function extentOf(arr) {
+  if (!arr || !arr.length) return { lo: 0, hi: 0, span: 0 }
+  let lo = Infinity
+  let hi = -Infinity
+  for (const v of arr) {
+    if (!Number.isFinite(v)) continue
+    if (v < lo) lo = v
+    if (v > hi) hi = v
+  }
+  if (!Number.isFinite(lo)) return { lo: 0, hi: 0, span: 0 }
+  return { lo, hi, span: hi - lo }
+}
+
+const medianOfNum = (arr) => {
+  if (!arr.length) return 0
+  const s = [...arr].sort((a, b) => a - b)
+  return s[Math.floor(s.length / 2)]
+}
+
+/**
+ * 数据体检：调参现场三类「假数据」陷阱，指标看着完美但什么都没测到。
+ *
+ * 1) 目标列恒等于实际列 —— 速率环模式下固件常把「目标」直接写成「实际」
+ *    （`yaw_target_deg = yaw_gyro_deg`），误差恒为 0，图表会报「完美跟踪」。
+ *    这类数据只能证明固件在跑，不能用来验收。
+ * 2) 调试通道全程恒定 —— 同一分支里 `wz` / `pid_out` 可能根本没被赋值，
+ *    打印出来是上一次的遗留值或 0；不能据此判断「控制器没输出」。
+ * 3) 采样间隔与标称节拍不符 —— 阻塞式 printf 会把 30 ms 帧拉长，
+ *    而环路内部若按固定 dt 积分，量出来的角速度/位移会系统性偏小。
+ *
+ * @returns {{issues: Array, fakePass: boolean, rateHz: number|null, nominalHz: number, dtMs: number|null}}
+ */
+export function inspectQuality(parsed, { nominalDt = 0.03, tolRatio = 0.08 } = {}) {
+  const issues = []
+  const channels = parsed?.channels
+  const get = (name) => (channels instanceof Map ? channels.get(name) : channels?.[name])
+  const n = parsed?.t?.length ?? 0
+  const nominalHz = nominalDt > 0 ? 1 / nominalDt : null
+
+  // ---- 1) 目标 ≡ 实际（假达标 / 目标被从动）----
+  let fakePass = false
+  for (const [a, b] of [['YawT', 'YawNow'], ['target', 'actual']]) {
+    const va = get(a)
+    const vb = get(b)
+    if (!va || !vb || va.length < 20) continue
+    const m = Math.min(va.length, vb.length)
+    let eq = 0
+    for (let i = 0; i < m; i++) if (Math.abs(va[i] - vb[i]) <= 1e-9) eq++
+    const ratio = eq / m
+    const { span } = extentOf(va)
+    if (span <= 0.5 || ratio < 0.6) continue
+    const pct = (ratio * 100).toFixed(1)
+    if (ratio >= 0.98) {
+      fakePass = true
+      issues.push({
+        level: 'error',
+        code: 'fake-pass',
+        text: `\`${a}\` 有 ${pct}% 的样本与 \`${b}\` **完全相等**（指令跨度 ${span.toFixed(1)}）。`
+          + '这是「环路把目标写成实际值」的典型特征，误差恒为 0 —— **这份数据不能用来验收**。'
+          + '航向环请改成「用手扭车头 / 平移扰动」来激发。',
+      })
+    } else {
+      issues.push({
+        level: 'warn',
+        code: 'target-slaved',
+        text: `\`${a}\` 有 ${pct}% 的样本与 \`${b}\` 完全相等：这是**速率环模式**的固件行为`
+          + '（ω≠0 时把航向目标直接写成当前航向），所以这段时间里「航向跟踪误差」恒为 0，是假象。'
+          + '轮速面板仍然有效；要验收 ω，请对 `YawNow` 求导再与指令比，或用一个外部角度基准。',
+      })
+    }
+  }
+
+  // ---- 2) 调试通道全程恒定 ----
+  const yawSpan = extentOf(get('YawNow')).span
+  if (yawSpan > 1) {
+    for (const name of ['wz', 'pid_out', 'rate_damp']) {
+      const arr = get(name)
+      if (!arr || arr.length < 20) continue
+      if (extentOf(arr).span < 1e-9) {
+        issues.push({
+          level: 'warn',
+          code: 'stale-channel',
+          text: `\`${name}\` 全程恒定（航向却动了 ${yawSpan.toFixed(1)}°）——该调试量在当前模式下没被更新，`
+            + '打印出来是遗留值。**不要**据此判断控制器有没有输出。',
+        })
+      }
+    }
+  }
+
+  // ---- 3) 采样率 vs 标称节拍 ----
+  let rateHz = null
+  let dtMs = null
+  const t = parsed?.t
+  if (t && t.length > 8) {
+    const d = []
+    for (let i = 1; i < t.length; i++) {
+      const dt = t[i] - t[i - 1]
+      if (dt > 0 && Number.isFinite(dt)) d.push(dt)
+    }
+    const med = medianOfNum(d)
+    if (med > 0) {
+      dtMs = med * 1000
+      rateHz = 1 / med
+      const dev = (med - nominalDt) / nominalDt
+      if (Math.abs(dev) > tolRatio) {
+        issues.push({
+          level: 'warn',
+          code: 'tick-drift',
+          text: `实测帧间隔 ${dtMs.toFixed(1)} ms（${rateHz.toFixed(1)} Hz），标称 ${(nominalDt * 1000).toFixed(0)} ms（${nominalHz.toFixed(1)} Hz），`
+            + `偏差 ${(dev * 100).toFixed(1)}%。若固件按固定 dt 积分，航向/角速度会按同一比例失真，`
+            + '验收前先用「转一整圈回到原角度」核对航向标度。',
+        })
+      }
+    }
+  }
+
+  if (parsed?.skipped) {
+    issues.push({ level: 'info', code: 'skipped', text: `另有 ${parsed.skipped} 行非数据输出（状态回包等）被忽略。` })
+  }
+
+  return { issues, fakePass, rateHz, nominalHz, dtMs, samples: n }
+}
+
 /* ------------------------------------------------------------------ 指标 */
 
 /** 各量纲的验收门限（与 content.js 的 accept 对齐） */

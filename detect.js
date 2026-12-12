@@ -103,6 +103,95 @@ function shortPath(f) {
   return f.split(/[\\/]/).slice(-3).join('/')
 }
 
+/** 只读浅层文件清单：根目录 + 常见子目录，用来判断构建/烧录链 */
+async function listTop(dir) {
+  const out = []
+  for (const sub of ['', 'tools', 'cmake', 'scripts']) {
+    const d = sub ? join(dir, sub) : dir
+    const ents = await readdir(d).catch(() => [])
+    for (const e of ents) out.push(sub ? `${sub}/${e}` : e)
+  }
+  // 构建产物一般在 build/<preset>/ 下，再往下看一层
+  for (const preset of await readdir(join(dir, 'build')).catch(() => [])) {
+    for (const e of await readdir(join(dir, 'build', preset)).catch(() => [])) {
+      out.push(`build/${preset}/${e}`)
+    }
+  }
+  return out
+}
+
+/**
+ * 调试通道：有串口就走在线调参；没有串口时给出「改常量烧录」与「改代码」
+ * 两条路，并判断工程有没有构建 / 烧录链。
+ */
+function detectChannels(interfaces, projectFiles) {
+  const has = (re) => projectFiles.some((f) => re.test(f))
+  const serial = Boolean(
+    interfaces.find((i) => i.id === 'telemetry')?.ok && interfaces.find((i) => i.id === 'gain')?.ok,
+  )
+  const build = has(/CMakeLists\.txt|CMakePresets\.json|Makefile|platformio\.ini/i)
+  const flashCfg = projectFiles.find((f) => /\.cfg$/i.test(f) && /openocd|wldbg|jlink|daplink|stlink/i.test(f)) ?? null
+  const linker = has(/\.ld$/i)
+  const hex = projectFiles.find((f) => /\.hex$/i.test(f)) ?? null
+  const preset = projectFiles.find((f) => /CMakePresets\.json$/i.test(f)) ? 'Debug' : null
+  return { serial, build, flashCfg, linker, hex, preset, files: projectFiles }
+}
+
+/**
+ * 渲染「没有串口调试接口怎么办」的三条路
+ */
+export function renderChannels(p) {
+  const c = p.channels
+  const need = p.interfaces.filter((i) => !i.ok)
+  const out = ['## 调试通道（没有串口调试接口时怎么办）', '']
+
+  out.push(
+    '| 通道 | 前提 | 每轮成本 | 说明 |',
+    '| --- | --- | --- | --- |',
+    `| **A 在线调参（串口）** | 遥测 + 在线改增益 | 秒级 | ${c.serial ? '✅ 本工程可用：AA/BB 帧直接改参数、回读遥测，`stage=chart` / `stage=trial` 直接跑' : '❌ 本工程缺遥测或在线改增益接口'} |`,
+    `| **B 改常量 + 重新烧录** | 参数是编译期常量 + 有构建/烧录链 | 1–3 分钟/轮 | ${c.build ? (c.flashCfg || c.hex ? '✅ 本工程可走：改 `#define` → 重编译 → 烧录 → 采集' : '⚠️ 有构建链，但没找到烧录配置/产物，需补烧录命令') : '❌ 没识别到构建系统'} |`,
+    `| **C 改代码加接口** | 缺遥测/改增益/清零等接口 | 一次性 + 之后秒级 | 先出「修改建议报告」并等你同意，再动代码（只增不改） |`,
+    '',
+  )
+
+  if (need.length) {
+    out.push(`本工程缺 ${need.length} 项接口：${need.map((i) => i.name).join('、')}。`, '')
+    out.push(`**结论：只能走 B 或 C。** 想快就用 B（每轮烧一次）；想长期好用就用 C（加一次接口，之后都走 A）。`, '')
+  } else {
+    out.push('本工程接口齐备，默认走 A；只有在你要求「不改工程、只烧常量」时才有必要用 B。', '')
+  }
+
+  if (c.build) {
+    const preset = c.preset ? `--preset ${c.preset}` : ''
+    out.push(
+      '### B 的具体走法（每轮）',
+      '',
+      '```',
+      '1) 改常量（只动参数，不改逻辑）',
+      '2) cmake --build build/Debug            # 或 cmake ' + preset + ' && cmake --build build/Debug',
+      c.flashCfg
+        ? `3) openocd -f ${c.flashCfg} -c "program ${c.hex ?? 'build/Debug/<target>.hex'} verify reset exit"`
+        : '3) 用你的调试器烧录（J-Link / ST-Link / pyOCD）',
+      '4) 重新采集 → chassis_tune stage=chart',
+      '```',
+      '',
+      '> 代价：每轮要重烧；RAM 里在线改的增益会丢；参数必须是编译期常量。',
+      '',
+    )
+  }
+
+  out.push(
+    '### C 的具体走法',
+    '',
+    '1. 我给出「修改建议报告」：现象与证据 → 文件:函数 → 改法（只增不改）→ 风险与是否要重烧',
+    '2. 你同意后才改代码',
+    '3. 加完接口后回到 A，之后每轮秒级',
+    '',
+    '> 铁律不变：能靠参数解决的，不烧代码；必须烧代码/改代码的，先报告再动手。',
+  )
+  return out.join('\n')
+}
+
 async function collectSources(dir, acc = [], depth = 0) {
   if (depth > 6 || acc.length >= MAX_FILES) return acc
   let entries
@@ -238,7 +327,17 @@ export async function probeProject(dir) {
     return { id: it.id, name: it.name, why: it.why, ok: Boolean(hit), file: hit?.file ?? null }
   })
 
-  return { files, params, motors, roles, chassisLikely, interfaces, hasSteer, protocol: checkProtocol(sources) }
+  return {
+    files,
+    params,
+    motors,
+    roles,
+    chassisLikely,
+    interfaces,
+    hasSteer,
+    channels: detectChannels(interfaces, await listTop(dir)),
+    protocol: checkProtocol(sources),
+  }
 }
 
 /**

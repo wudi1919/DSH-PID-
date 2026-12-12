@@ -199,11 +199,27 @@ writeFileSync(join(FIXTURE, 'src', 'main.c'), [
   'void App_Loop(void) { Mo_PID[1].Target = 0.0f; actual_f[0] = Mo_PID[1].Target; }',
 ].join('\n') + '\n')
 
+// 构建 / 烧录链：给 channel 阶段判断用
+writeFileSync(join(FIXTURE, 'CMakeLists.txt'), 'project(fake)\n')
+writeFileSync(join(FIXTURE, 'CMakePresets.json'), '{}\n')
+mkdirSync(join(FIXTURE, 'tools'), { recursive: true })
+writeFileSync(join(FIXTURE, 'tools', 'openocd.cfg'), '# openocd config\n')
+mkdirSync(join(FIXTURE, 'build', 'Debug'), { recursive: true })
+writeFileSync(join(FIXTURE, 'build', 'Debug', 'fake.hex'), 'fake\n')
+
 const probe = await run({ stage: 'auto', projectDir: FIXTURE })
 check('auto 探测出电机清单', probe.includes('电机清单'))
 check('auto 输出含铁律', probe.includes('调参铁律'))
 check('auto 读出现有参数', probe.includes('当前参数'))
 check('auto 缺接口措辞已改', probe.includes('默认不改程序') && probe.includes('修改建议报告'))
+check('auto 带出调试通道', probe.includes('调试通道'))
+
+// 调试通道：缺串口时的两条备选路（改常量烧录 / 改代码）
+const ch = await run({ stage: 'channel', projectDir: FIXTURE })
+check('channel 给三条路', ch.includes('A 在线调参') && ch.includes('B 改常量') && ch.includes('C 改代码'))
+check('channel 识别构建与烧录链', ch.includes('openocd') && ch.includes('fake.hex') && ch.includes('cmake --build'))
+check('缺接口时结论是 B 或 C', ch.includes('只能走 B 或 C'))
+check('改代码前先出报告', ch.includes('修改建议报告'))
 
 const guide = await run({ stage: 'heading', chassis: 'mecanum', projectDir: FIXTURE })
 check('指南含铁律', guide.includes('调参铁律'))
