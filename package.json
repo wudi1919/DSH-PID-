@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-chassis-tune",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "Chassis PID tuning advisor for DeepSeek Harness: geometry/unit calibration first (encoder CPR, wheel radius, K=(L+W)/2 open-loop), data-quality checks before every chart, reciprocating motion tests across a low/mid/high speed range with per-leg forward/reverse comparison, automatic chassis detection, Welch spectrum diagnosis, a 5-round tuning loop that stops and reports, and a channel picker (online serial / constant + reflash / code change) for projects without a serial debug port.",
   "type": "module",
   "license": "MIT",
@@ -23,6 +23,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
+    "assets",
+    "screenshots.json",
     "icon.svg",
     "README.md",
     "LICENSE"
