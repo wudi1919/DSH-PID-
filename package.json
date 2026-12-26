@@ -1,12 +1,12 @@
 {
   "name": "dsh-plugin-chassis-tune",
-  "version": "1.8.1",
+  "version": "1.8.8",
   "description": "Chassis PID tuning advisor for DeepSeek Harness: geometry/unit calibration first (encoder CPR, wheel radius, K=(L+W)/2 open-loop), data-quality checks before every chart, reciprocating motion tests across a low/mid/high speed range with per-leg forward/reverse comparison, automatic chassis detection, Welch spectrum diagnosis, a 5-round tuning loop that stops and reports, and a channel picker (online serial / constant + reflash / code change) for projects without a serial debug port.",
   "type": "module",
   "license": "MIT",
   "keywords": ["dsh", "dsh-plugin", "robotics", "pid", "chassis", "mecanum", "swerve", "chart", "telemetry", "motion", "spectrum"],
   "scripts": {
-    "test": "node test/chart-demo.mjs"
+    "test": "node test/chart-demo.mjs && node test/detect-test.mjs"
   },
   "exports": {
     ".": "./index.js",

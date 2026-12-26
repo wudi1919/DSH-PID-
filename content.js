@@ -435,6 +435,11 @@ export function motionPlan(chassisId, { inferred = false, speedsText = null, ome
   const reverseOf = (it) => negateFrame(it.frame) ?? it.minusNote ?? '反向同幅值';
   const out = [`# ${ch.zh} — 运动功能测试（往复式）`, '', `> ${m.capability}`];
   if (inferred) out.push('', '> 底盘类型是**按源码推断**的；识别错了就显式传 `chassis`。');
+  out.push(
+    '',
+    '> **帧格式是默认协议 `chassis-pid-v1` 的**：`AA 55` + 三个大端 int16（Vx/Vy mm/s、ω 车轮等效 RPM）。若你的工程用的不是这套协议（例如自定义帧头/CRC/float 负载），下面的帧只是**数值示例**，要按你自己的协议重新编码，不能直接发。',
+    '> 默认档位（100/200/300 mm/s、16/48/96 RPM）是按小车量级给的起点；大车或高速底盘请用 `speeds=` / `omega=` 改成自己合适的档位。',
+  );
 
   out.push(
     '',

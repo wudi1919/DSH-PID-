@@ -23,7 +23,7 @@ import {
   renderTelemetryTraps,
   roadmap,
 } from './content.js'
-import { probeProject, renderChannels, renderProbe, renderParams } from './detect.js'
+import { probeProject, renderChannels, renderProbe, renderParams, clearProbeCache } from './detect.js'
 import { renderProtocol } from './protocol.js'
 import {
   PALETTE,
@@ -55,6 +55,7 @@ import {
   evaluate,
   formatGains,
   ledgerPath,
+  limitsFor,
   loadLedger,
   parseGains,
   renderChecks,
@@ -68,7 +69,7 @@ export const inject = ['tools']
 const CHASSIS_IDS = CHASSIS.map((c) => c.id)
 const STAGE_IDS = [
   ...STAGES.map((s) => s.id),
-  'roadmap', 'auto', 'protocol', 'chart', 'motion', 'spectrum', 'trial', 'channel',
+  'roadmap', 'auto', 'protocol', 'chart', 'motion', 'spectrum', 'trial', 'channel', 'facts', 'session',
 ]
 
 const LOG_HEADER = '时间,数据文件,环节,参数,稳态误差/平均误差,超调,调节时间,纹波,折线图,模式'
@@ -300,6 +301,14 @@ const tool = {
         type: 'string',
         description: 'stage=spectrum 可选。已知的低通/陷波拐点(Hz)，会在谱图与峰值表里标出来对照',
       },
+      limits: {
+        type: 'string',
+        description: 'stage=trial 可选。覆盖本环的验收门限（默认门限是按小车量级写的）："maxAbs=5,mae=2" 或 JSON {"maxAbs":5}',
+      },
+      facts: {
+        type: 'string',
+        description: 'stage=facts 必填。要存进工程档案 chassis-tune.json 的 JSON（人工确认的事实，优先于自动推断）：例如 {"chassis":"mecanum","motors":["drive","drive","drive","drive"]}；也可放 limits / protocol / notes。多次调用按顶层字段合并。',
+      },
     },
     required: ['stage'],
   },
@@ -313,6 +322,77 @@ const tool = {
       throw new Error(`未知调试阶段 "${args.stage}"，可用：${STAGE_IDS.join(', ')}`)
     }
     exec.signal?.throwIfAborted?.()
+
+    // ---- 调参会话进度（可选的第 5 项；启动时问用户要不要看）----
+    if (stage === 'session') {
+      if (!args.projectDir) throw new Error('stage=session 需要 projectDir')
+      const dir = join(String(args.projectDir), 'pid-charts')
+      const names = (await readdir(dir).catch(() => [])).filter((n) => /^tune-loop-.*\.json$/.test(n))
+      if (!names.length) {
+        return ['## 调参会话进度', '', `\`${dir}\` 里还没有 \`tune-loop-*.json\` 记录（\`stage=trial\` 每轮会写一份）。`].join('\n')
+      }
+      const rows = []
+      for (const n of names.sort()) {
+        try {
+          const j = JSON.parse(await readFile(join(dir, n), 'utf8'))
+          const rounds = Array.isArray(j.rounds) ? j.rounds : []
+          const last = rounds[rounds.length - 1]
+          rows.push([
+            j.loop ?? '?', j.session ?? '?', `${rounds.length}/${MAX_ROUNDS}`,
+            last?.verdict === 'pass' ? '✅ 达标' : last ? '⚠️ 未达标' : '—',
+            last?.gains ?? '—',
+            last?.verdict === 'pass' ? '写回固件定版 + 复验' : rounds.length >= MAX_ROUNDS ? '5 轮用完 → 看停止报告' : '继续下一轮 trial',
+          ])
+        } catch { /* 坏文件跳过 */ }
+      }
+      return [
+        '## 调参会话进度（可选）',
+        '',
+        mdTable(['环', '会话', '轮次', '上次判定', '上次参数', '下一步'], rows),
+        '',
+        '> 来自 `pid-charts/tune-loop-*.json`。想看某一环的详细轮次，用 `stage=trial` 的同一 session 继续即可。',
+      ].join('\n')
+    }
+
+    // ---- 工程档案：把「人确认过的事实」写进 <projectDir>/chassis-tune.json ----
+    // 之后 probeProject 优先读它（chassis / motors / protocol / limits / notes），
+    // 换电脑、换会话、换人都不用再靠聊天上下文。
+    if (stage === 'facts') {
+      if (!args.projectDir) throw new Error('stage=facts 需要 projectDir')
+      if (!args.facts) {
+        throw new Error('stage=facts 需要 facts（JSON 字符串，如 {"chassis":"mecanum","motors":["drive","drive","drive","drive"]}）')
+      }
+      let obj
+      try {
+        obj = JSON.parse(String(args.facts))
+      } catch (e) {
+        throw new Error(`facts 不是合法 JSON：${e.message}`)
+      }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('facts 必须是一个 JSON 对象')
+      if (obj.chassis != null && !CHASSIS_IDS.includes(String(obj.chassis))) {
+        throw new Error(`未知底盘类型 "${obj.chassis}"，可用：${CHASSIS_IDS.join(', ')}`)
+      }
+      if (obj.motors != null) {
+        const ok = Array.isArray(obj.motors) && obj.motors.every((r) => ['drive', 'steer', 'unknown'].includes(typeof r === 'string' ? r : r?.role))
+        if (!ok) throw new Error('motors 必须是角色数组：元素为 "drive" / "steer" / "unknown"（也认 {"role":"drive"}）')
+      }
+      const dir = String(args.projectDir)
+      const file = join(dir, 'chassis-tune.json')
+      let old = {}
+      try { old = JSON.parse(await readFile(file, 'utf8')) } catch { /* 首次创建 */ }
+      const next = { ...old, ...obj, version: 1, updatedAt: new Date().toISOString() }
+      await writeFile(file, JSON.stringify(next, null, 2) + '\n', 'utf8')
+      clearProbeCache(dir)
+      return [
+        `已写入工程档案：\`${file}\``,
+        '',
+        '```json',
+        JSON.stringify(next, null, 2),
+        '```',
+        '',
+        '> 以后 `probeProject` 会优先读这份档案（人工确认 > 自动推断）；档案一改，扫描缓存自动失效并重扫。',
+      ].join('\n')
+    }
 
     // ---- 调参结果绘图 + 记录 ----
     if (stage === 'chart') {
@@ -626,6 +706,21 @@ const tool = {
       }
       const projectDir = args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(file))
       const gains = args.gains ? String(args.gains).trim() : ''
+      // 可选：limits="maxAbs=5,mae=2" 或 JSON {"maxAbs":5} → 覆盖本轮门限（换底盘/换量程/换编码器分辨率时用）
+      let overrides = null
+      if (args.limits) {
+        const raw = String(args.limits).trim()
+        let obj = null
+        try { obj = JSON.parse(raw) } catch { /* 也可能是 key=value 形式 */ }
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+          obj = {}
+          for (const part of raw.split(/[,;]/)) {
+            const m = /([A-Za-z_]+)\s*=\s*(-?[\d.]+)/.exec(part)
+            if (m) obj[m[1]] = Number(m[2])
+          }
+        }
+        if (obj && Object.keys(obj).length) overrides = obj
+      }
       // 每个运动项 / 每次试验一个独立会话，各自最多 5 轮，不会互相占轮次
       const session = String(args.session || basename(file, extname(file))).trim() || 'default'
 
@@ -664,14 +759,14 @@ const tool = {
             `## ${loopName(loop)} · 本项不按航向保持判`,
             '',
             `- 数据：\`${file}\``,
-            `- 目标 YawT 在 ${span.toFixed(0)}° 范围内变化：这是 **ω 工况**，固件已切到速率环（RATE_KP / RATE_KI），航向 Kp 不参与闭环`,
-            `- 实测偏差：最大 ${metrics.maxAbs != null ? metrics.maxAbs.toFixed(1) : '—'}°、RMS ${metrics.rms != null ? metrics.rms.toFixed(2) : '—'}° —— 属于**速率跟踪滞后**，不是航向漂移`,
+            `- 目标 YawT 在 ${span.toFixed(0)}° 范围内变化 → 这是**转向跟踪**场景（目标在动），不是航向保持；很多固件在 ω≠0 时会切到对陀螺角速度闭环的速率环 → 先确认这个模式下闭环的是哪个量，别拿航向 Kp 去追变化的 target`,
+            `- 实测偏差：最大 ${metrics.maxAbs != null ? metrics.maxAbs.toFixed(1) : '—'}°、RMS ${metrics.rms != null ? metrics.rms.toFixed(2) : '—'}° —— 属于**跟踪误差**，不是航向漂移`,
             '',
             '**下一步（按顺序）**',
             '',
-            '1. 先确认速率环参数：`RATE_KP`、`RATE_KI`、速率反馈低通（`RATE_LPF_ALPHA`）',
-            '2. 再看 ω 指令本身是否过大（本轮每腿 1.5 s、ω=48 RPM 等效）',
-            '3. 想在线改速率环增益，需要 BB 帧的速率环索引（6~9 是可选扩展，本工程未实现）——这是**改程序**，先出修改建议报告',
+            '1. 确认固件在 ω≠0 时的模式：多数实现对**陀螺角速度**做 PI（速率环），该调速率环的 Kp/Ki（导航工程里叫 `RATE_KP` / `RATE_KI` / `RATE_LPF_ALPHA`），不是航向 Kp',
+            '2. 看 ω 指令是否过大、目标变化是否超出响应能力',
+            '3. 速率环增益能不能在线改取决于你的协议（可选扩展）；不能就改常量重编译',
             '',
             `> 未计入 5 轮迭代（当前会话 \`${session}\`）：调错环比调不对更费时间。`,
           ].join('\n')
@@ -689,7 +784,34 @@ const tool = {
         }
       }
 
-      const ev = evaluate(loop, mode, metrics)
+      // ③ 测量分辨率地板 + 工程档案门限（优先级：args.limits > 档案 limits > 默认）
+      let floorRpm = null
+      const floorNotes = []
+      try {
+        const probe = await probeProject(projectDir)
+        if (!overrides && probe?.profile?.present && probe.limits && typeof probe.limits === 'object') {
+          const byLoop = probe.limits[loop]
+          const flat = byLoop && typeof byLoop === 'object' ? byLoop : probe.limits
+          const num = {}
+          for (const [k, v] of Object.entries(flat)) if (Number.isFinite(Number(v))) num[k] = Number(v)
+          if (Object.keys(num).length) overrides = num
+        }
+        floorRpm = probe?.resolution?.rpmStep ?? null
+      } catch { /* 探测失败不影响 trial */ }
+      if (floorRpm && floorRpm > 0) {
+        const eff = { ...(overrides ?? {}) }
+        let raised = false
+        for (const s of limitsFor(loop, mode, overrides)) {
+          if (s.unit === 'RPM' && s.limit < floorRpm) {
+            eff[s.key] = Math.ceil(floorRpm * 10) / 10
+            floorNotes.push(`- ⚠️ ${s.label} 门限 ${s.limit} ${s.unit} 低于测速量化台阶 **${floorRpm.toFixed(1)} RPM**（1 个编码器计数 = 60/(窗口×CPR)）→ 按 ${eff[s.key]} RPM 判`)
+            raised = true
+          }
+        }
+        if (raised) overrides = eff
+      }
+
+      const ev = evaluate(loop, mode, metrics, overrides)
       const roundLegs = splitLegs(g.xs, g.cmd, g.act)
       const legSum = roundLegs.length >= 2 ? summarizeLegs(roundLegs) : null
       const round = {
@@ -715,6 +837,7 @@ const tool = {
         '',
         renderChecks(ev.checks),
         '',
+        ...(floorNotes.length ? [...floorNotes, ''] : []),
       ]
 
       if (legSum && legSum.asym) {
@@ -735,6 +858,13 @@ const tool = {
           '',
           renderRounds(ledger.rounds),
           '',
+          '### 定版：把这一轮参数写回固件（收尾）',
+          '',
+          '1. **写回常量**：把本轮增益写进固件的默认值（`PID_config(...)` 初值 / `#define` / 对应变量）——在线下发的增益复位就丢。',
+          '2. **重编译 + 烧录 + 复位**（只改参数，不改逻辑）。',
+          '3. **复验**：复位后用同样的工况、同样的档位再采一轮 → `stage=chart`，确认与调参时一致。',
+          '4. **归档**：本轮参数已写进 `pid-charts/tune-log.csv`；把定版值记到 README/注释里方便下次对照。',
+          '',
           `> 记录：\`${saved}\``,
         )
         return lines.join('\n')
@@ -752,14 +882,17 @@ const tool = {
         return lines.join('\n')
       }
 
-      const adv = advise({ loop, mode, metrics, gains, history: ledger.rounds.slice(0, -1), flatness })
+      const adv = advise({ loop, mode, metrics, gains, history: ledger.rounds.slice(0, -1), flatness, overrides })
       const next = adv.next ? { ...parseGains(gains), [adv.next.key]: adv.next.to } : null
       lines.push(`**结论：⚠️ 未达标（第 ${round.n}/${MAX_ROUNDS} 轮）**`, '')
       if (adv.reason) lines.push(`- 判据：${adv.reason}`)
       if (next) {
         lines.push(`- 下一轮参数：\`${formatGains(next)}\``)
         const frame = gainFrame(loop, next)
-        if (frame) lines.push(`- 下发帧（默认协议）：\`${frame}\``)
+        if (frame) {
+          lines.push(`- 下发帧（默认协议 chassis-pid-v1 的 BB 66 帧）：\`${frame}\``)
+          lines.push('  > 这条帧只在工程实现了默认 BB 66 增益协议时才能直接发（看 stage=auto 的协议对照）；不是这套协议的工程请按自己的调参帧换算，或直接改常量重编译。')
+        }
       } else if (adv.escalate) {
         lines.push('- 该环继续调增益收益很低：先解决上面判据里的瓶颈。')
       }
@@ -805,6 +938,8 @@ const tool = {
           ? renderChannels(probe)
           : '> 接口齐备：默认走「在线调参（串口）」。没有串口调试口时还可以选「改常量烧录」或「改代码加接口」——`chassis_tune(stage="channel")` 看三条路的代价。',
         '',
+        '> 可选：启动时问用户一句「要不要先看上次的调参进度？」——要的话 `chassis_tune(stage="session", projectDir="…")`（哪个环、第几轮、上次判定、下一步）。',
+        '',
         renderPrinciples(),
       ].filter(Boolean).join('\n')
     }
@@ -841,6 +976,14 @@ const tool = {
         throw new Error(`未知底盘类型 "${args.chassis}"，可用：${CHASSIS_IDS.join(', ')}`)
       }
       let text = motionPlan(chassis, { inferred, speedsText: args.speeds, omegaText: args.omega })
+      // 泛用性守卫：motionPlan 里的帧按「默认协议 chassis-pid-v1」写（AA 55 + 3×int16）。
+      // 工程若不是这套协议（stage=auto 的协议对照能判出来），这些帧不能直接发。
+      const frameNote = probe?.protocol?.matchesDefault === false
+        ? '> ⛔ **本工程的串口协议不是默认的 `chassis-pid-v1`** → 下面所有 `AA 55 …` 帧只是默认协议的示例，**不能直接发给这个工程**。先把实际帧格式填进 `protocol.js`（或告诉我），再按那套格式换算这些速度值。'
+        : probe
+          ? '> ✅ 已确认工程实现了默认 `chassis-pid-v1`（AA 55 + 3×int16）→ 下面的帧可直接用。'
+          : '> ⚠️ 没传 `projectDir`，无法确认工程是否用默认协议 `chassis-pid-v1`（AA 55 + 3×int16）。若你的固件就是照这个插件写的默认协议，可以照用；否则先 `stage=auto projectDir=…` 对一下协议，或把实际帧格式告诉我，**别把下面的帧直接发出去**。'
+      text = `${frameNote}\n\n${text}`
       if (probe) text += '\n\n' + renderParams(probe)
       return text
     }

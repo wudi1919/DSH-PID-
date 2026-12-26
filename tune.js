@@ -45,8 +45,14 @@ const LIMITS = {
 
 const DEFAULT_LIMITS = { hold: [{ key: 'mae', label: '平均误差', limit: 2, unit: '' }] }
 
-export function limitsFor(loop, mode) {
-  return LIMITS[loop]?.[mode] ?? LIMITS[loop]?.hold ?? DEFAULT_LIMITS.hold
+export function limitsFor(loop, mode, overrides = null) {
+  const base = LIMITS[loop]?.[mode] ?? LIMITS[loop]?.hold ?? DEFAULT_LIMITS.hold
+  if (!overrides || typeof overrides !== 'object') return base
+  // limits="maxAbs=5,mae=2" → 按指标 key 覆盖门限（换底盘/换量程/换编码器分辨率时用）
+  return base.map((s) => {
+    const v = Number(overrides[s.key])
+    return overrides[s.key] != null && Number.isFinite(v) && v > 0 ? { ...s, limit: v } : s
+  })
 }
 
 /** 'Kp=0.15, Ki=0.02, Kd=0' → { Kp: 0.15, Ki: 0.02, Kd: 0 } */
@@ -69,8 +75,8 @@ const round3 = (v) => Math.round(v * 1000) / 1000
  * 判定一轮：返回逐项检查与是否通过。
  * metrics 用 analyze 或 analyzeError 的结果。
  */
-export function evaluate(loop, mode, metrics) {
-  const checks = limitsFor(loop, mode).map((spec) => {
+export function evaluate(loop, mode, metrics, overrides = null) {
+  const checks = limitsFor(loop, mode, overrides).map((spec) => {
     const raw = metrics[spec.key]
     const value = raw == null || !Number.isFinite(raw) ? null : raw
     const mag = value == null ? null : spec.abs ? Math.abs(value) : value
@@ -90,10 +96,12 @@ export function evaluate(loop, mode, metrics) {
  * 下一轮参数建议。
  * history 是 ledger.rounds（已记录的轮次），用于判断「调了没效果」。
  */
-export function advise({ loop, mode, metrics, gains, history = [], flatness = null }) {
+export function advise({ loop, mode, metrics, gains, history = [], flatness = null, overrides = null }) {
   const g = parseGains(gains)
   const has = (k) => Number.isFinite(g[k])
-  const bump = (k, factor, cap) => {
+  // 不设硬上限：Kp 上限（航向 0.255、轮速 2.5）是默认 BB 帧单字节缩放的限制，
+  // 别的协议/别的底盘不受这个数约束；原来写死会把本就大于上限的好参数「调低」。
+  const bump = (k, factor, cap = Infinity) => {
     const cur = has(k) ? g[k] : 0
     const next = Math.min(cap, Math.max(0, round3(cur * factor)))
     return { key: k, from: cur, to: next }
@@ -114,7 +122,7 @@ export function advise({ loop, mode, metrics, gains, history = [], flatness = nu
   const out = { next: null, reason: '', escalate: false, note: '' }
 
   const fail = (key) => {
-    const c = evaluate(loop, mode, metrics).checks.find((x) => x.key === key)
+    const c = evaluate(loop, mode, metrics, overrides).checks.find((x) => x.key === key)
     return c ? !c.ok && !c.missing : false
   }
 
@@ -126,13 +134,13 @@ export function advise({ loop, mode, metrics, gains, history = [], flatness = nu
     }
     if (fail('maxAbs')) {
       if (metrics.ripple != null && metrics.ripple > 1.5) {
-        out.next = bump('Kp', 0.85, 0.255)
+        out.next = bump('Kp', 0.85)
         out.reason = `最大偏差 ${metrics.maxAbs.toFixed(2)}° 且纹波 ${metrics.ripple.toFixed(2)}° 偏大 → 已在振荡，先降 Kp`
       } else if (improved && !improved.better) {
-        out.next = bump('Kp', 0.85, 0.255)
+        out.next = bump('Kp', 0.85)
         out.reason = '上一轮提 Kp 后最大偏差没有改善（已过拐点）→ 回退一档，别再往上加'
       } else {
-        out.next = bump('Kp', 1.25, 0.255)
+        out.next = bump('Kp', 1.25)
         out.reason = `最大偏差 ${metrics.maxAbs.toFixed(2)}°，纹波正常 → 先提 Kp`
       }
       return out
@@ -153,16 +161,16 @@ export function advise({ loop, mode, metrics, gains, history = [], flatness = nu
     }
     if (mode === 'step') {
       if (fail('overshootPct')) {
-        out.next = bump('Kp', 0.85, 2.5)
+        out.next = bump('Kp', 0.85)
         out.reason = `超调 ${metrics.overshootPct.toFixed(1)}% 超过 15% → 降 Kp`
       } else if (fail('settleTimeS')) {
-        out.next = bump('Kp', 1.2, 2.5)
+        out.next = bump('Kp', 1.2)
         out.reason = `调节时间 ${metrics.settleTimeS.toFixed(2)}s 偏长 → 提 Kp`
       } else if (fail('ssErr')) {
         out.next = { key: 'Ki', from: has('Ki') ? g.Ki : 0, to: round3((has('Ki') ? g.Ki : 0) + 0.02) }
         out.reason = `稳态误差 ${metrics.ssErr.toFixed(2)} RPM → 提 Ki`
       } else if (fail('ripple')) {
-        out.next = bump('Kp', 0.9, 2.5)
+        out.next = bump('Kp', 0.9)
         out.reason = `纹波 ${metrics.ripple.toFixed(1)} RPM 偏大 → 略降 Kp`
       }
       return out
@@ -170,6 +178,18 @@ export function advise({ loop, mode, metrics, gains, history = [], flatness = nu
     out.reason = mode === 'track'
       ? '往复/多段指令下误差主要来自换向打滑与前馈不足，调 PID 增益收益有限 → 先查速度前馈'
       : '保持工况误差偏大 → 查前馈与静摩擦补偿'
+    out.escalate = true
+    return out
+  }
+
+  if (loop === 'motor-position') {
+    out.reason = '定角度环误差偏大：先核对编码器/减速比、机械零位与位置死区（常见瓶颈），再考虑加位置 Kp；本规则不自动给角度环增益'
+    out.escalate = true
+    return out
+  }
+
+  if (loop === 'position') {
+    out.reason = '位置误差多来自里程计标定（R、K=(L+W)/2、ODOM_SCALE）与打滑，先核对这些，再考虑加位置 Kp；本规则不自动给位置环增益'
     out.escalate = true
     return out
   }
