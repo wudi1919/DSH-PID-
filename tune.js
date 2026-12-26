@@ -200,9 +200,21 @@ export function advise({ loop, mode, metrics, gains, history = [], flatness = nu
 
 /* ------------------------------------------------------------------ 记录 */
 
+/**
+ * 调参产物统一落点：<工程根>/pid-tuning/
+ *   charts/  折线图 / 频谱图（SVG、PNG）
+ *   logs/    tune-log.csv、tune-loop-*.json（会话与轮次记录）
+ *   data/    原始遥测数据（可按 yaw/ motion/ 等再分）
+ */
+export const TUNE_ROOT = 'pid-tuning'
+export function tuneDirs(projectDir) {
+  const root = join(projectDir, TUNE_ROOT)
+  return { root, charts: join(root, 'charts'), logs: join(root, 'logs'), data: join(root, 'data') }
+}
+
 export function ledgerPath(projectDir, loop, session = 'default') {
   const safe = String(session).replace(/[^\w.-]+/g, '-').slice(0, 60) || 'default'
-  return join(projectDir, 'pid-charts', `tune-loop-${loop}-${safe}.json`)
+  return join(tuneDirs(projectDir).logs, `tune-loop-${loop}-${safe}.json`)
 }
 
 export async function loadLedger(projectDir, loop, session) {

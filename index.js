@@ -62,6 +62,8 @@ import {
   renderRounds,
   renderStopReport,
   saveLedger,
+  tuneDirs,
+  TUNE_ROOT,
 } from './tune.js'
 
 export const inject = ['tools']
@@ -213,7 +215,7 @@ const tool = {
     + '铁律：只改参数、不改程序；确需改程序时先给「修改建议报告」并等用户确认。'
     + '每轮调完 PID 必须用 stage=chart 出折线图：传 dataFile（CSV/JSON；多个文件用逗号分隔做「调前/调后」对比），'
     + '可选 wheel 只看某个轮子、gains 记录本轮参数；它会生成 SVG 折线图、算出超调/调节时间/稳态误差/纹波，'
-    + '图与记录集中放在工程根的 pid-charts/ 目录（自动创建），并把这一轮追加到该目录的 tune-log.csv。'
+    + '图与记录集中放在工程根的 pid-tuning/ 目录（自动创建，再分 charts/ 图、logs/ 记录、data/ 原始数据），并把这一轮追加到 logs/tune-log.csv。'
     + '出图前先做「数据体检」：目标列≡实际列（速率环把目标写成实际值）、调试通道恒定为遗留值、帧率与标称节拍不符，'
     + '这些都会点名警告——避免拿「假达标」的数据当验收证据。'
     + 'stage=protocol 输出串口协议规格（默认 AA/BB 帧，可在 protocol.js 换成自己的协议）；'
@@ -259,7 +261,7 @@ const tool = {
       },
       outDir: {
         type: 'string',
-        description: 'stage=chart 可选。图表集中存放的目录，默认取工程根的 pid-charts/（不存在会自动创建）',
+        description: 'stage=chart 可选。图表集中存放的目录，默认取工程根的 pid-tuning/charts/（不存在会自动创建）',
       },
       outFile: {
         type: 'string',
@@ -326,7 +328,7 @@ const tool = {
     // ---- 调参会话进度（可选的第 5 项；启动时问用户要不要看）----
     if (stage === 'session') {
       if (!args.projectDir) throw new Error('stage=session 需要 projectDir')
-      const dir = join(String(args.projectDir), 'pid-charts')
+      const dir = tuneDirs(String(args.projectDir)).logs
       const names = (await readdir(dir).catch(() => [])).filter((n) => /^tune-loop-.*\.json$/.test(n))
       if (!names.length) {
         return ['## 调参会话进度', '', `\`${dir}\` 里还没有 \`tune-loop-*.json\` 记录（\`stage=trial\` 每轮会写一份）。`].join('\n')
@@ -350,7 +352,7 @@ const tool = {
         '',
         mdTable(['环', '会话', '轮次', '上次判定', '上次参数', '下一步'], rows),
         '',
-        '> 来自 `pid-charts/tune-loop-*.json`。想看某一环的详细轮次，用 `stage=trial` 的同一 session 继续即可。',
+        '> 来自 `pid-tuning/logs/tune-loop-*.json`。想看某一环的详细轮次，用 `stage=trial` 的同一 session 继续即可。',
       ].join('\n')
     }
 
@@ -453,13 +455,9 @@ const tool = {
       const subtitle = gains ? `参数：${gains}` : ''
       const svg = renderChart({ panels, title, subtitle, xLabel })
 
-      // 图表集中放到工程根的 pid-charts/（每次自动建），不再散落在数据文件旁边
-      const chartDir = args.outDir
-        ? String(args.outDir)
-        : join(
-          args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(base.file)),
-          'pid-charts',
-        )
+      // 图表集中放到工程根的 pid-tuning/charts/（每次自动建），不再散落在数据文件旁边
+      const chartRoot = args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(base.file))
+      const chartDir = args.outDir ? String(args.outDir) : tuneDirs(chartRoot).charts
       await mkdir(chartDir, { recursive: true })
 
       const out = args.outFile
@@ -484,10 +482,12 @@ const tool = {
       }
 
       // ---- 记录：每轮一行，便于看「调前 / 调后」的收敛过程 ----
+      // 默认落点 <工程根>/pid-tuning/logs/tune-log.csv（与图表 charts/ 分开）
       const stamp = nowStamp()
       const logFile = args.logFile
         ? String(args.logFile)
-        : join(chartDir, 'tune-log.csv')
+        : join(tuneDirs(chartRoot).logs, 'tune-log.csv')
+      await mkdir(dirname(logFile), { recursive: true })
       const logRows = runs.map((r) => {
         const g = r.groups[0]
         const mode = modeOf(g.cmd)
@@ -612,9 +612,9 @@ const tool = {
       const filterHz = Number(args.filterHz) || 0
       const marks = filterHz > 0 ? [{ freq: filterHz, label: `低通 ${filterHz} Hz` }] : []
 
-      const chartDir = args.projectDir
-        ? join(String(args.projectDir), 'pid-charts')
-        : join(await findProjectRoot(dirname(file)), 'pid-charts')
+      const chartDir = tuneDirs(
+        args.projectDir ? String(args.projectDir) : await findProjectRoot(dirname(file)),
+      ).charts
       await mkdir(chartDir, { recursive: true })
       const out = join(
         chartDir,
@@ -863,7 +863,7 @@ const tool = {
           '1. **写回常量**：把本轮增益写进固件的默认值（`PID_config(...)` 初值 / `#define` / 对应变量）——在线下发的增益复位就丢。',
           '2. **重编译 + 烧录 + 复位**（只改参数，不改逻辑）。',
           '3. **复验**：复位后用同样的工况、同样的档位再采一轮 → `stage=chart`，确认与调参时一致。',
-          '4. **归档**：本轮参数已写进 `pid-charts/tune-log.csv`；把定版值记到 README/注释里方便下次对照。',
+          '4. **归档**：本轮参数已写进 `pid-tuning/logs/tune-log.csv`；把定版值记到 README/注释里方便下次对照。',
           '',
           `> 记录：\`${saved}\``,
         )

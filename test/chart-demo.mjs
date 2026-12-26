@@ -114,11 +114,11 @@ const full = await run({
   title: '麦轮航向 + 四轮定速（调后）',
 })
 console.log('\n===== stage=chart：固件遥测 =====\n' + full)
-const chartDir = join(PROJ, 'pid-charts')
+const chartDir = join(PROJ, 'pid-tuning', 'charts')
 check('输出含指标表', full.includes('| 稳态误差'))
 check('输出含铁律提醒', full.includes('本轮只改参数'))
-check('图表集中到工程根的 pid-charts/', existsSync(join(chartDir, 'wheel-m1-after-pid.svg')))
-check('调参记录也落在 pid-charts/', existsSync(join(chartDir, 'tune-log.csv')) && full.includes(join('pid-charts', 'tune-log.csv')))
+check('图表集中到工程根的 pid-tuning/charts/', existsSync(join(chartDir, 'wheel-m1-after-pid.svg')))
+check('调参记录落在 pid-tuning/logs/', existsSync(join(PROJ, 'pid-tuning', 'logs', 'tune-log.csv')) && full.includes(join('pid-tuning', 'logs', 'tune-log.csv')))
 
 const wheel2 = await run({ stage: 'chart', dataFile: after, wheel: '2' })
 const wheel2Head = wheel2.split('### 最近几次调参')[0]
@@ -322,7 +322,7 @@ const specFile = join(DATA, 'spectrum-fail.csv')
 writeHeadingCsv(specFile, 8)
 const specOut = await run({ stage: 'spectrum', dataFile: specFile, projectDir: PROJ, filterHz: '1.2' })
 check('spectrum 输出谱峰与判读', specOut.includes('### 谱峰') && specOut.includes('谱平坦度') && specOut.includes('判读'))
-check('spectrum 生成 SVG', existsSync(join(PROJ, 'pid-charts', 'spectrum-fail-spectrum.svg')))
+check('spectrum 生成 SVG', existsSync(join(PROJ, 'pid-tuning', 'charts', 'spectrum-fail-spectrum.svg')))
 check('spectrum 标出低通拐点', specOut.includes('已知低通拐点：1.2 Hz'))
 
 /* ------------------------------------------------------ 5 轮迭代 stage */
@@ -354,7 +354,7 @@ check('报告指出增益不是瓶颈', last.includes('增益已不是瓶颈'))
 // 达标用例：reset 后一轮就通过
 const pass = await run({ stage: 'trial', dataFile: passFile, gains: 'Kp=0.15, Ki=0.02, Kd=0', projectDir: PROJ, reset: true })
 check('trial 达标即停止', pass.includes('达标 → 停止迭代'))
-check('迭代记录落盘（按会话分文件）', readdirSync(join(PROJ, 'pid-charts')).some((f) => f.startsWith('tune-loop-heading-')))
+check('迭代记录落盘（按会话分文件）', readdirSync(join(PROJ, 'pid-tuning', 'logs')).some((f) => f.startsWith('tune-loop-heading-')))
 
 let errs = 0
 for (const bad of [{ stage: 'chart' }, { stage: 'nope' }]) {
